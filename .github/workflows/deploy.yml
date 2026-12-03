@@ -1,9 +1,11 @@
 name: Deploy BeatForge
 
+
 on:
   push:
     branches: [ main ]
   workflow_dispatch:
+
 
 permissions:
   contents: read
@@ -21,7 +23,7 @@ jobs:
       - uses: actions/configure-pages@v5
       - run: |
           mkdir -p _site
-          cp -r index.html desktop mobile README.md LICENSE _site/
+          cp -r index.html desktop mobile README.md LICENSE firebase-config.js _site/
       - uses: actions/upload-pages-artifact@v3
         with:
           path: '_site'
