@@ -748,18 +748,51 @@ function soJamNet(st) {
   const dot = $('#jamNetDot'); if (dot) dot.className = 'w-2 h-2 rounded-full ' + (st === 'live' ? 'bg-emerald-400' : 'bg-zinc-600');
   const label = $('#jamStatus'); if (label) label.textContent = st === 'live' ? 'Live sync' : 'Offline — local session only';
 }
-function soJamDoc(s) { const c = Object.assign({}, s); delete c._remote; return c; }
+function soJamDoc(s) {
+  const c = Object.assign({}, s); delete c._remote;
+  // Firestore's JS SDK rejects nested arrays, and music.pattern is a 2D
+  // grid (tracks x steps). Flatten it for the wire, with rows/cols so the
+  // read side can reshape it. Copy music first — the shallow copy above
+  // still shares the live session's music object.
+  if (c.music && Array.isArray(c.music.pattern) && c.music.pattern.length && Array.isArray(c.music.pattern[0])) {
+    const rows = c.music.pattern.length, cols = c.music.pattern[0].length;
+    c.music = Object.assign({}, c.music, { pattern: c.music.pattern.flat(), patternRows: rows, patternCols: cols });
+  }
+  return c;
+}
+// Reshape a flattened Firestore pattern back to the nested grid the
+// sequencer uses. Passes an already-nested (local) pattern through.
+function soJamUnflattenPattern(m) {
+  if (!m || !Array.isArray(m.pattern)) return m ? m.pattern : m;
+  if (m.pattern.length && Array.isArray(m.pattern[0])) return m.pattern;
+  const rows = m.patternRows || 15, cols = m.patternCols || 128;
+  const flat = m.pattern, out = [];
+  for (let r = 0; r < rows; r++) {
+    const row = flat.slice(r * cols, (r + 1) * cols);
+    while (row.length < cols) row.push(0);
+    out.push(row);
+  }
+  return out;
+}
 function soJamSessionWrite(s) {
   if (!SOJ.fb) return;
-  SOJ.fb.db.collection('so_sessions').doc(s.id).set(Object.assign(soJamDoc(s), { updatedAt: Date.now() }), { merge: true }).catch(e => {
-    console.warn('jam write failed', e);
-    // Don't spam the toast on the 1s music-publish poll: once per session per 10s.
-    const now = Date.now();
-    if (SOJ._lastWriteErrId !== s.id || now - (SOJ._lastWriteErrAt || 0) > 10000) {
-      SOJ._lastWriteErrId = s.id; SOJ._lastWriteErrAt = now;
-      toast('Jam sync failed — session not saved online (' + (e && e.code ? e.code : 'write rejected') + ')');
-    }
-  });
+  let payload;
+  try { payload = Object.assign(soJamDoc(s), { updatedAt: Date.now() }); }
+  catch (e) { soJamWriteFail(s, e); return; }
+  let p;
+  try { p = SOJ.fb.db.collection('so_sessions').doc(s.id).set(payload, { merge: true }); }
+  catch (e) { soJamWriteFail(s, e); return; }
+  p.catch(e => soJamWriteFail(s, e));
+}
+// One throttled error surface for session writes (sync validation throws
+// and async rejections alike). The 1s music-publish poll must not spam it.
+function soJamWriteFail(s, e) {
+  console.warn('jam write failed', e);
+  const now = Date.now();
+  if (SOJ._lastWriteErrId !== s.id || now - (SOJ._lastWriteErrAt || 0) > 10000) {
+    SOJ._lastWriteErrId = s.id; SOJ._lastWriteErrAt = now;
+    toast('Jam sync failed — session not saved online (' + (e && e.code ? e.code : (e && e.message ? e.message : 'write rejected')) + ')');
+  }
 }
 
 // Sessions created before anonymous sign-in finished carry the temporary
@@ -955,7 +988,7 @@ function soJamApplyMusic(m) {
     if (typeof m.timeSig === 'number') { timeSig = m.timeSig; const t = $('#timeSig'); if (t) t.value = String(m.timeSig); }
     if (typeof m.key === 'number') { soKeyRoot = m.key; const k = $('#soKey'); if (k) k.value = String(m.key); }
     if (typeof m.scale === 'string') { const sc = $('#scale'); if (sc && SO_SCALES[m.scale]) sc.value = m.scale; }
-    if (Array.isArray(m.pattern)) pattern = m.pattern;
+    if (Array.isArray(m.pattern)) pattern = soJamUnflattenPattern(m);
     if (Array.isArray(m.pianoPattern)) pianoPattern = m.pianoPattern;
     renderSequencer(); drawPianoNotes(); renderPiano(); renderChordBar();
   } finally { SOJ.applyingRemote = false; }
