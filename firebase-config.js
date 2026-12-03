@@ -1,9 +1,11 @@
 /**
  * Sounding Out — Firebase config (Jam / multiplayer)
  * ---------------------------------------------------
- * Paste your own Firebase project's web config here to turn Jam live.
- * Until then the app runs offline: sessions, presence and chat stay on
- * this device only, and the Jam tab says so.
+ * LIVE since Dec 3, 2026. Project "Sounding Out"
+ * (project ID groovelab-coisp — a renamed blank shell, no new project
+ * was created; the account was at its 18-project limit).
+ * Anonymous sign-in enabled; Firestore + Realtime Database live with
+ * the rules below.
  *
  * Collections used: so_sessions, so_profiles, so_projects
  * Realtime Database paths: so_presence/<sessionId>/<uid>, so_chat/<sessionId>
@@ -38,11 +40,11 @@
  * }
  */
 window.FIREBASE_CONFIG = {
-  apiKey: "PASTE_YOURS_HERE",
-  authDomain: "PASTE_YOURS_HERE",
-  databaseURL: "PASTE_YOURS_HERE",
-  projectId: "PASTE_YOURS_HERE",
-  storageBucket: "PASTE_YOURS_HERE",
-  messagingSenderId: "PASTE_YOURS_HERE",
-  appId: "PASTE_YOURS_HERE"
+  apiKey: "AIzaSyDJTyxkbEAZM2pkq_l9LoUlGMcAzmXU_u8",
+  authDomain: "groovelab-coisp.firebaseapp.com",
+  databaseURL: "https://groovelab-coisp-default-rtdb.firebaseio.com",
+  projectId: "groovelab-coisp",
+  storageBucket: "groovelab-coisp.firebasestorage.app",
+  messagingSenderId: "554931129592",
+  appId: "1:554931129592:web:9ce67a3a004346e8fd7f0d"
 };
