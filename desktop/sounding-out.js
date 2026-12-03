@@ -751,7 +751,35 @@ function soJamNet(st) {
 function soJamDoc(s) { const c = Object.assign({}, s); delete c._remote; return c; }
 function soJamSessionWrite(s) {
   if (!SOJ.fb) return;
-  SOJ.fb.db.collection('so_sessions').doc(s.id).set(Object.assign(soJamDoc(s), { updatedAt: Date.now() }), { merge: true }).catch(() => {});
+  SOJ.fb.db.collection('so_sessions').doc(s.id).set(Object.assign(soJamDoc(s), { updatedAt: Date.now() }), { merge: true }).catch(e => {
+    console.warn('jam write failed', e);
+    // Don't spam the toast on the 1s music-publish poll: once per session per 10s.
+    const now = Date.now();
+    if (SOJ._lastWriteErrId !== s.id || now - (SOJ._lastWriteErrAt || 0) > 10000) {
+      SOJ._lastWriteErrId = s.id; SOJ._lastWriteErrAt = now;
+      toast('Jam sync failed — session not saved online (' + (e && e.code ? e.code : 'write rejected') + ')');
+    }
+  });
+}
+
+// Sessions created before anonymous sign-in finished carry the temporary
+// local UID as creator/member, which the Firestore rule (creator must equal
+// the signed-in UID) rejects. Re-stamp them with the real Firebase UID
+// once sign-in completes, then push them online.
+function soJamAdoptUid(prevUid, newUid) {
+  let changed = false;
+  SOJ.sessions.forEach(s => {
+    if (s._remote) return;
+    if (s.creator === prevUid) { s.creator = newUid; changed = true; }
+    if (Array.isArray(s.members)) s.members = s.members.map(m => { if (m === prevUid) { changed = true; return newUid; } return m; });
+    if (Array.isArray(s.joinReq)) s.joinReq.forEach(r => {
+      if (r && r.uid === prevUid) { r.uid = newUid; changed = true; }
+      if (r && r.votes && Object.prototype.hasOwnProperty.call(r.votes, prevUid)) { r.votes[newUid] = r.votes[prevUid]; delete r.votes[prevUid]; changed = true; }
+    });
+  });
+  if (!changed) return;
+  soJamSaveLocal();
+  SOJ.sessions.filter(s => !s._remote).forEach(s => soJamSessionWrite(s));
 }
 
 async function soJamInitFirebase() {
@@ -764,13 +792,16 @@ async function soJamInitFirebase() {
     await soLoadScript('https://www.gstatic.com/firebasejs/10.12.0/firebase-database-compat.js');
     firebase.initializeApp(cfg);
     await firebase.auth().signInAnonymously();
+    const prevUid = SOJ.me.uid;
     const u = firebase.auth().currentUser; if (u) SOJ.me.uid = u.uid;
     SOJ.fb = { db: firebase.firestore(), rtdb: firebase.database() };
     SOJ.mode = 'live';
     soJamNet('live');
+    if (u && prevUid && prevUid !== u.uid) soJamAdoptUid(prevUid, u.uid);
     SOJ.fb.db.collection('so_sessions').orderBy('updatedAt', 'desc').limit(20).onSnapshot(qs => {
       const remote = []; qs.forEach(d => remote.push(Object.assign({ id: d.id, _remote: true }, d.data())));
-      const local = SOJ.sessions.filter(s => !s._remote);
+      const remoteIds = new Set(remote.map(r => r.id));
+      const local = SOJ.sessions.filter(s => !s._remote && !remoteIds.has(s.id));
       SOJ.sessions = [...remote, ...local];
       // Only re-render the lobby; an open session keeps its own subscription
       // so a chat draft is never wiped by a remote update.
@@ -808,7 +839,7 @@ function renderJamLobby(body) {
   const nameInput = body.querySelector('#soJamName');
   nameInput.onchange = () => {
     SOJ.me.name = nameInput.value.trim(); soJamSaveMe();
-    if (SOJ.fb) SOJ.fb.db.collection('so_profiles').doc(SOJ.me.uid).set({ name: SOJ.me.name }, { merge: true }).catch(() => {});
+    if (SOJ.fb) SOJ.fb.db.collection('so_profiles').doc(SOJ.me.uid).set({ name: SOJ.me.name }, { merge: true }).catch(e => { console.warn('jam profile write failed', e); toast('Could not save your Jam name online'); });
   };
   body.querySelector('#soJamCreate').onclick = () => {
     const name = body.querySelector('#soJamNewName').value.trim() || 'Untitled session';
