@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
-<title>BeatForge Mobile — Sketch</title>
+<title>Sounding Out Mobile — Sketch</title>
 <meta name="theme-color" content="#070a10">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -84,7 +84,7 @@ select{appearance:none;padding-right:28px}
 <div class="app">
   <header>
     <div class="top">
-      <h1>BeatForge <b>Mobile</b></h1>
+      <h1>Sounding Out <b>Mobile</b></h1>
       <div class="tempo">
         <button id="minus" aria-label="slower">−</button>
         <div class="bpm"><span id="bpmVal">120</span></div>
@@ -117,7 +117,7 @@ select{appearance:none;padding-right:28px}
   <div class="card">
     <button class="close" id="closeModal">×</button>
     <h2>Send to Desktop</h2>
-    <p>Scan this QR or copy the link to open in BeatForge v6/v7</p>
+    <p>Scan this QR or copy the link to open in Sounding Out on desktop</p>
     <div id="qrcode"></div>
     <div class="urlbox">
       <input id="shareUrl" readonly>
@@ -238,7 +238,7 @@ function makeURL(){
 function showModal(url){modal.hidden=false;shareUrl.value=url;const qr=document.getElementById('qrcode');qr.innerHTML='';new QRCode(qr,{text:url,width:200,height:200,colorDark:'#000',colorLight:'#fff',correctLevel:QRCode.CorrectLevel.M})}
 
 // PWA
-const manifest={name:"BeatForge Mobile",short_name:"BeatForge",start_url:".",display:"standalone",background_color:"#070a10",theme_color:"#070a10",icons:[{src:"data:image/svg+xml;base64,"+btoa(`<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'><rect width='512' height='512' rx='120' fill='#05070c'/><g fill='none' stroke-linecap='round' stroke-width='36'><path d='M120 180h70v180h-70z' stroke='#ff3b82'/><path d='M225 140h70v260h-70z' stroke='#00e5ff'/><path d='M330 200h70v140h-70z' stroke='#ffe75c'/></g></svg>`),sizes:"512x512",type:"image/svg+xml",purpose:"any maskable"}]};
+const manifest={name:"Sounding Out Mobile",short_name:"Sounding Out",start_url:".",display:"standalone",background_color:"#070a10",theme_color:"#070a10",icons:[{src:"data:image/svg+xml;base64,"+btoa(`<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'><rect width='512' height='512' rx='120' fill='#05070c'/><g fill='none' stroke-linecap='round' stroke-width='36'><path d='M120 180h70v180h-70z' stroke='#ff3b82'/><path d='M225 140h70v260h-70z' stroke='#00e5ff'/><path d='M330 200h70v140h-70z' stroke='#ffe75c'/></g></svg>`),sizes:"512x512",type:"image/svg+xml",purpose:"any maskable"}]};
 document.getElementById('manifest').href=URL.createObjectURL(new Blob([JSON.stringify(manifest)],{type:'application/json'}));
 if('serviceWorker' in navigator){const sw=`const C='bfm-v1';self.addEventListener('install',e=>{e.waitUntil(caches.open(C).then(c=>c.addAll(['./'])))});self.addEventListener('fetch',e=>{e.respondWith(caches.match(e.request).then(r=>r||fetch(e.request)))})`;navigator.serviceWorker.register(URL.createObjectURL(new Blob([sw],{type:'text/javascript'})))}
 

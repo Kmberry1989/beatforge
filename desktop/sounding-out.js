@@ -1,0 +1,1110 @@
+'use strict';
+/* ============================================================================
+   Sounding Out v8 — merge layer (Beatforge + Sounding Things Out)
+   ----------------------------------------------------------------------------
+   Everything in this file is layered ON TOP of the Beatforge v7 core in
+   index.html. It adds:
+     1. Sample import — user audio files as drum samples AND instrument
+        sounds (picker + drag-drop, assign, trim, gain). No seeded packs.
+     2. Jam — Sounding Things Out's Firebase shared session, adapted so two
+        people can play the same pattern together (pattern / tempo / key /
+        scale sync, presence, chat). Runs local-only until a real Firebase
+        config is pasted into firebase-config.js.
+     3. Snap-to-key / scale lock (Sounding Things Out nearestScale), magic
+        chords + progressions, quantization for MIDI-recorded notes, tap
+        tempo (from the Hum prototype), and auto-tune — Sounding Things
+        Out's modulated-delay pitch shifter (live, as a built-in plugin)
+        plus its offline hard-tune render for mic takes. There is no
+        "auto-enhance" feature in any source project; these are the real
+        equivalents that exist.
+     4. Master scope (waveform / spectrogram) on the Mixer tab.
+   The host's globals (bpm, pattern, pianoPattern, tracks, customBuffers,
+   playSound, playSynthNote, toggleNote, renderPiano, renderMixer,
+   saveProjectDB, loadProjectDB, onMidi, loadBuiltIn, workletSources,
+   BUILTIN_PLUGINS, initAudio, toast, dbPromise) are wrapped, never edited.
+   ========================================================================== */
+
+const SO = window.SO = {}; // debug / test handle
+const soClamp = (v, a, b) => Math.min(b, Math.max(a, v));
+const soUid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const soEsc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const soLoadScript = src => new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+
+/* ================= Scales / snap-to-key (Sounding Things Out) ================= */
+const SO_NOTES12 = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
+const SO_SCALES = {
+  'Chromatic': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+  'Major': [0, 2, 4, 5, 7, 9, 11],
+  'Minor': [0, 2, 3, 5, 7, 8, 10],
+  'Dorian': [0, 2, 3, 5, 7, 9, 10],
+  'Pentatonic Major': [0, 2, 4, 7, 9],
+  'Pentatonic Minor': [0, 3, 5, 7, 10],
+  'Blues': [0, 3, 5, 6, 7, 10],
+};
+let soKeyRoot = 0;   // pitch class of the session key (0 = C)
+let soSnap = true;   // snap placed / recorded notes to the scale
+
+function soScaleIntervals() { const s = $('#scale'); return SO_SCALES[s ? s.value : 'Chromatic'] || SO_SCALES['Chromatic']; }
+function soScalePcs() { return soScaleIntervals().map(iv => (soKeyRoot + iv) % 12); }
+// Nearest scale note (MIDI) to m, in the current key/scale. Port of STO nearestScale.
+function soNearestScaleMidi(m) {
+  const sc = soScaleIntervals(); let best = m, bd = 1e9;
+  for (let o = -2; o <= 2; o++) for (const iv of sc) {
+    const cand = 60 + soKeyRoot + iv + o * 12, d = Math.abs(cand - m);
+    if (d < bd) { bd = d; best = cand; }
+  }
+  return best;
+}
+// Nearest scale note index (0..23, MIDI 60+n) to a piano-roll note index.
+function soNearestScaleNote(noteIdx) {
+  if (soScaleIntervals().length === 12) return noteIdx;
+  return soClamp(soNearestScaleMidi(60 + noteIdx) - 60, 0, NOTES - 1);
+}
+SO.nearestScale = soNearestScaleNote; SO.nearestScaleMidi = soNearestScaleMidi; SO.SCALES = SO_SCALES;
+
+/* ================= 1. Sample import ================= */
+const SO_DRUM_IDS = () => (typeof trackDefs !== 'undefined' ? trackDefs.map(t => t.id).filter(id => id !== 'audio_in') : []);
+const SO_SYNTH_IDS = ['synth', 'synth_bass', 'synth_pad', 'synth_pluck', 'synth_lead'];
+const SO_SYNTH_LABELS = { synth: 'Synth', synth_bass: 'S-Bass', synth_pad: 'S-Pad', synth_pluck: 'S-Pluck', synth_lead: 'S-Lead' };
+let soSamples = [];      // {id,name,dur,kind:'drum'|'inst'|null,target,offset,length,gain,rootNote,buffer}
+let soInstBuffers = {};  // trackId -> AudioBuffer (instrument sounds)
+let soSeq = 0;
+SO.samples = () => soSamples; SO.instBuffers = () => soInstBuffers;
+
+function soSampleMetaForTarget(target, kind) { return soSamples.find(s => s.target === target && s.kind === kind); }
+
+function soBuildSamplePanel() {
+  const seq = $('#sequencer'); if (!seq || $('#soSamples')) return;
+  const panel = document.createElement('div');
+  panel.id = 'soSamples';
+  panel.className = 'mb-4 p-3 rounded-2xl bg-zinc-950/70 border border-zinc-900';
+  panel.innerHTML =
+    '<div class="flex items-center gap-2 flex-wrap">' +
+      '<h3 class="font-semibold text-sm">Samples</h3>' +
+      '<button id="soImportBtn" class="h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Import audio</button>' +
+      '<input id="soFileInput" type="file" accept="audio/*,.wav,.mp3,.ogg,.m4a,.webm,.flac" multiple class="hidden">' +
+      '<span class="text-[11px] text-zinc-500">Drop audio files here, or on a drum row. Assign to a drum row or a synth track.</span>' +
+    '</div>' +
+    '<div id="soSampleList" class="mt-2 space-y-2"></div>';
+  seq.parentNode.insertBefore(panel, seq);
+  $('#soImportBtn').onclick = () => $('#soFileInput').click();
+  $('#soFileInput').onchange = e => { soImportFiles(e.target.files); e.target.value = ''; };
+  panel.addEventListener('dragover', e => { e.preventDefault(); panel.classList.add('border-emerald-500/50'); });
+  panel.addEventListener('dragleave', () => panel.classList.remove('border-emerald-500/50'));
+  panel.addEventListener('drop', e => { e.preventDefault(); panel.classList.remove('border-emerald-500/50'); soImportFiles(e.dataTransfer.files); });
+}
+
+async function soImportFiles(fileList) {
+  const files = [...(fileList || [])];
+  if (!files.length) return;
+  await initAudio();
+  let added = 0;
+  for (const file of files) {
+    const okType = file.type.startsWith('audio/') || /\.(wav|mp3|ogg|m4a|webm|flac)$/i.test(file.name);
+    if (!okType) { toast('Not audio: ' + file.name); continue; }
+    try {
+      const ab = await file.arrayBuffer();
+      const buf = await audioCtx.decodeAudioData(ab);
+      const s = {
+        id: 'so' + (++soSeq), name: file.name, dur: buf.duration,
+        kind: null, target: null, offset: 0, length: buf.duration,
+        gain: 1, rootNote: 0, buffer: buf,
+      };
+      // Default: first drum row with no custom sample and no sample assigned.
+      const free = SO_DRUM_IDS().find(id => !customBuffers[id] && !soSamples.some(x => x.target === id));
+      if (free) soSetSampleTarget(s, free);
+      soSamples.push(s); added++;
+    } catch (e) { toast('Could not decode: ' + file.name); }
+  }
+  if (added) { renderSampleList(); toast('Imported ' + added + ' file' + (added > 1 ? 's' : '')); }
+}
+
+function soSetSampleTarget(s, target) {
+  // Clear any other sample holding this target.
+  soSamples.forEach(x => { if (x !== s && x.target === target) { x.target = null; x.kind = null; } });
+  if (s.target && s.kind === 'drum' && customBuffers[s.target] === s.buffer) delete customBuffers[s.target];
+  if (s.target && s.kind === 'inst' && soInstBuffers[s.target] === s.buffer) delete soInstBuffers[s.target];
+  s.target = target || null;
+  if (!target) { s.kind = null; return; }
+  if (SO_SYNTH_IDS.includes(target)) { s.kind = 'inst'; soInstBuffers[target] = s.buffer; }
+  else { s.kind = 'drum'; customBuffers[target] = s.buffer; }
+}
+
+function renderSampleList() {
+  const list = $('#soSampleList'); if (!list) return;
+  list.innerHTML = '';
+  if (!soSamples.length) { list.innerHTML = '<div class="text-[11px] text-zinc-600">No imported samples yet.</div>'; return; }
+  const drumOpts = SO_DRUM_IDS().map(id => {
+    const def = trackDefs.find(t => t.id === id);
+    return '<option value="' + id + '">' + soEsc((def && def.name) || id) + '</option>';
+  }).join('');
+  const synthOpts = SO_SYNTH_IDS.map(id => '<option value="' + id + '">' + SO_SYNTH_LABELS[id] + '</option>').join('');
+  soSamples.forEach(s => {
+    const chip = document.createElement('div');
+    chip.className = 'flex items-center gap-2 flex-wrap text-xs bg-zinc-900/60 border border-zinc-800 rounded-lg px-2 py-1.5';
+    chip.innerHTML =
+      '<span class="font-medium max-w-[150px] truncate" title="' + soEsc(s.name) + '">' + soEsc(s.name) + '</span>' +
+      '<span class="text-zinc-500">' + s.dur.toFixed(2) + 's</span>' +
+      '<select class="so-assign h-6 px-1 rounded bg-zinc-950 border border-zinc-800 text-[11px]">' +
+        '<option value="">—</option><optgroup label="Drums">' + drumOpts + '</optgroup>' +
+        '<optgroup label="Instruments">' + synthOpts + '</optgroup></select>' +
+      '<label class="flex items-center gap-1 text-zinc-400">Start <input type="range" class="so-range so-start" min="0" max="' + Math.max(0, s.dur - 0.05).toFixed(2) + '" step="0.01" value="' + s.offset.toFixed(2) + '"> <span class="so-start-v text-zinc-300 w-9">' + s.offset.toFixed(2) + 's</span></label>' +
+      '<label class="flex items-center gap-1 text-zinc-400">Len <input type="range" class="so-range so-len" min="0.05" max="' + Math.max(0.05, s.dur - s.offset).toFixed(2) + '" step="0.01" value="' + Math.min(s.length, s.dur - s.offset).toFixed(2) + '"> <span class="so-len-v text-zinc-300 w-9">' + Math.min(s.length, s.dur - s.offset).toFixed(2) + 's</span></label>' +
+      '<label class="flex items-center gap-1 text-zinc-400">Gain <input type="range" class="so-range so-gain" min="0" max="1.5" step="0.01" value="' + s.gain + '"></label>' +
+      '<button class="so-play h-6 px-2 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700">Play</button>' +
+      '<button class="so-remove h-6 px-2 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-400">Remove</button>';
+    const assign = chip.querySelector('.so-assign');
+    assign.value = s.target || '';
+    assign.onchange = () => { soSetSampleTarget(s, assign.value || null); renderSampleList(); };
+    const start = chip.querySelector('.so-start'), lenEl = chip.querySelector('.so-len');
+    start.oninput = () => {
+      s.offset = +start.value; chip.querySelector('.so-start-v').textContent = s.offset.toFixed(2) + 's';
+      lenEl.max = Math.max(0.05, s.dur - s.offset).toFixed(2);
+      if (s.length > s.dur - s.offset) { s.length = s.dur - s.offset; lenEl.value = s.length.toFixed(2); chip.querySelector('.so-len-v').textContent = s.length.toFixed(2) + 's'; }
+    };
+    lenEl.oninput = () => { s.length = +lenEl.value; chip.querySelector('.so-len-v').textContent = s.length.toFixed(2) + 's'; };
+    chip.querySelector('.so-gain').oninput = e => { s.gain = +e.target.value; };
+    chip.querySelector('.so-play').onclick = async () => {
+      await initAudio();
+      const src = audioCtx.createBufferSource(); src.buffer = s.buffer;
+      const g = audioCtx.createGain(); g.gain.value = s.gain;
+      src.connect(g).connect(masterGain);
+      src.start(0, Math.min(s.offset, s.dur - 0.01), Math.max(0.02, Math.min(s.length, s.dur - s.offset)));
+    };
+    chip.querySelector('.so-remove').onclick = () => {
+      soSetSampleTarget(s, null);
+      soSamples = soSamples.filter(x => x !== s);
+      renderSampleList();
+    };
+    list.appendChild(chip);
+  });
+}
+
+/* Drum playback with trim/gain — wraps the host's playSound. */
+const _soPlaySound = playSound;
+playSound = function (tIdx, time, v, vel) {
+  if (!audioCtx || vel <= 0.01) return;
+  const id = trackDefs[tIdx].id;
+  const meta = soSampleMetaForTarget(id, 'drum');
+  const buf = customBuffers[id];
+  if (meta && buf) {
+    const src = audioCtx.createBufferSource(); src.buffer = buf;
+    const g = audioCtx.createGain();
+    const off = Math.min(meta.offset, buf.duration - 0.01);
+    const len = Math.max(0.02, Math.min(meta.length, buf.duration - off));
+    g.gain.setValueAtTime(vel * (meta.gain ?? 1), time);
+    g.gain.exponentialRampToValueAtTime(0.001, time + len);
+    src.connect(g).connect(tracks[id].input);
+    src.start(time, off, len);
+    return;
+  }
+  _soPlaySound(tIdx, time, v, vel);
+};
+
+/* Instrument playback — an assigned sample replaces the synth, pitched by note. */
+const _soPlaySynthNote = playSynthNote;
+playSynthNote = function (trackId, noteIdx, time, vel, lenSteps = 1) {
+  const buf = soInstBuffers[trackId];
+  if (buf && tracks[trackId] && audioCtx) {
+    const meta = soSampleMetaForTarget(trackId, 'inst');
+    const root = meta ? meta.rootNote : 0;
+    const src = audioCtx.createBufferSource(); src.buffer = buf;
+    const rate = Math.pow(2, (noteIdx - root) / 12);
+    src.playbackRate.value = rate;
+    const g = audioCtx.createGain();
+    const dur = Math.max(0.1, (60 / bpm / 4) * lenSteps);
+    const off = meta ? Math.min(meta.offset, buf.duration - 0.01) : 0;
+    const len = meta ? Math.max(0.02, Math.min(meta.length, buf.duration - off)) : buf.duration;
+    const gv = vel * 0.3 * (meta ? (meta.gain ?? 1) : 1);
+    g.gain.setValueAtTime(0, time);
+    g.gain.linearRampToValueAtTime(gv, time + 0.01);
+    g.gain.setValueAtTime(gv, time + Math.max(0.02, dur - 0.05));
+    g.gain.exponentialRampToValueAtTime(0.001, time + dur);
+    src.connect(g).connect(tracks[trackId].input);
+    src.start(time, off, Math.min(len, dur * rate));
+    return;
+  }
+  _soPlaySynthNote(trackId, noteIdx, time, vel, lenSteps);
+};
+
+/* Save/load extension — drum buffers ride with the host save; instrument
+   buffers + sample metadata live in a second record ('autosave-so'). */
+async function soSaveExtension() {
+  const db = await dbPromise;
+  const ser = {};
+  for (const id in soInstBuffers) {
+    const buf = soInstBuffers[id], channels = [];
+    for (let c = 0; c < buf.numberOfChannels; c++) channels.push(buf.getChannelData(c));
+    ser[id] = { sr: buf.sampleRate, channels };
+  }
+  const meta = soSamples.map(s => ({ id: s.id, name: s.name, dur: s.dur, kind: s.kind, target: s.target, offset: s.offset, length: s.length, gain: s.gain, rootNote: s.rootNote }));
+  const tx = db.transaction('projects', 'readwrite');
+  tx.objectStore('projects').put({ meta, instBuffers: ser }, 'autosave-so');
+}
+async function soLoadExtension() {
+  const db = await dbPromise;
+  const tx = db.transaction('projects', 'readonly');
+  const req = tx.objectStore('projects').get('autosave-so');
+  const data = await new Promise(res => { req.onsuccess = () => res(req.result); req.onerror = () => res(null); });
+  if (!data) return;
+  soSamples = []; soInstBuffers = {};
+  if (data.instBuffers) {
+    for (const id in data.instBuffers) {
+      const sb = data.instBuffers[id];
+      const buf = audioCtx.createBuffer(sb.channels.length, sb.channels[0].length, sb.sr);
+      for (let c = 0; c < sb.channels.length; c++) buf.copyToChannel(sb.channels[c], c);
+      soInstBuffers[id] = buf;
+    }
+  }
+  (data.meta || []).forEach(m => {
+    const s = Object.assign({}, m, { buffer: null });
+    if (m.kind === 'drum' && m.target && customBuffers[m.target]) s.buffer = customBuffers[m.target];
+    if (m.kind === 'inst' && m.target && soInstBuffers[m.target]) s.buffer = soInstBuffers[m.target];
+    if (s.buffer) soSamples.push(s);
+  });
+  renderSampleList();
+}
+
+/* ================= 2. Snap-to-key wiring + magic chords ================= */
+function soBuildPianoControls() {
+  const scaleSel = $('#scale'); if (!scaleSel || $('#soKey')) return;
+  // The scale select was decorative in v7 — wire it, and add the scales STO knows.
+  ['Pentatonic Major', 'Pentatonic Minor', 'Blues'].forEach(name => {
+    const o = document.createElement('option'); o.textContent = name; scaleSel.appendChild(o);
+  });
+  const keySel = document.createElement('select');
+  keySel.id = 'soKey';
+  keySel.className = 'h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs';
+  keySel.innerHTML = SO_NOTES12.map((n, i) => '<option value="' + i + '">' + n + '</option>').join('');
+  keySel.title = 'Key';
+  const snapWrap = document.createElement('label');
+  snapWrap.className = 'flex items-center gap-1 text-xs text-zinc-300 cursor-pointer select-none';
+  snapWrap.innerHTML = '<input id="soSnap" type="checkbox" checked class="accent-emerald-500"> Snap';
+  const quantSel = document.createElement('select');
+  quantSel.id = 'soQuant';
+  quantSel.className = 'h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs';
+  quantSel.title = 'Quantize grid for MIDI recording';
+  quantSel.innerHTML = '<option value="0">Quant: Off</option><option value="1">Quant: 1/16</option><option value="2">Quant: 1/8</option><option value="4">Quant: 1/4</option>';
+  const recBtn = document.createElement('button');
+  recBtn.id = 'soRecMidi';
+  recBtn.className = 'h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs';
+  recBtn.textContent = 'Rec MIDI';
+  const qBtn = document.createElement('button');
+  qBtn.id = 'soQuantizeBtn';
+  qBtn.className = 'h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs';
+  qBtn.textContent = 'Quantize';
+  const row = scaleSel.parentElement;
+  row.insertBefore(keySel, scaleSel);
+  row.insertBefore(snapWrap, scaleSel.nextSibling);
+  row.appendChild(quantSel); row.appendChild(recBtn); row.appendChild(qBtn);
+
+  keySel.onchange = () => { soKeyRoot = +keySel.value; renderPiano(); };
+  scaleSel.onchange = () => { renderPiano(); renderChordBar(); };
+  snapWrap.querySelector('#soSnap').onchange = e => { soSnap = e.target.checked; renderPiano(); };
+  recBtn.onclick = () => {
+    soRecMidi = !soRecMidi;
+    recBtn.classList.toggle('bg-red-600', soRecMidi);
+    recBtn.classList.toggle('text-white', soRecMidi);
+    recBtn.classList.toggle('border-red-500', soRecMidi);
+    if (soRecMidi && !isPlaying) toast('Rec MIDI armed — start Play to capture');
+  };
+  qBtn.onclick = () => soQuantizeCurrentTrack();
+
+  // Chords bar under the piano toolbar.
+  const toolbar = row.parentElement;
+  const bar = document.createElement('div');
+  bar.id = 'soChords';
+  bar.className = 'flex items-center gap-1.5 flex-wrap mt-2';
+  toolbar.parentNode.insertBefore(bar, toolbar.nextSibling);
+  renderChordBar();
+}
+
+/* Diatonic chords for the current key/scale, labelled by root + quality. */
+function soDiaChords() {
+  const sc = soScaleIntervals();
+  if (sc.length < 3) return [];
+  return sc.slice(0, 7).map((iv, idx) => {
+    const deg = i => sc[(idx + i) % 7] + ((idx + i) >= 7 ? 12 : 0);
+    const root = 12 + soKeyRoot + iv;
+    const third = 12 + soKeyRoot + deg(2), fifth = 12 + soKeyRoot + deg(4);
+    const t3 = (third - root) % 12, t5 = (fifth - root) % 12;
+    const rootPc = (soKeyRoot + iv) % 12;
+    let label = SO_NOTES12[rootPc];
+    if (t3 === 3) label += 'm';
+    if (t5 === 6) label += 'dim';
+    return { label, notes: [root, third, fifth].map(n => soClamp(n, 0, NOTES - 1)) };
+  });
+}
+function renderChordBar() {
+  const bar = $('#soChords'); if (!bar) return;
+  bar.innerHTML = '<span class="text-[10px] text-zinc-500 uppercase">Chords</span>';
+  soDiaChords().forEach((ch, i) => {
+    const b = document.createElement('button');
+    b.className = 'h-6 px-2 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-[11px]';
+    b.textContent = ch.label;
+    b.onclick = () => soInsertChord(ch.notes, 0, 2);
+    bar.appendChild(b);
+  });
+  const sep = document.createElement('span'); sep.className = 'text-zinc-700'; sep.textContent = '|'; bar.appendChild(sep);
+  const progLabel = document.createElement('span'); progLabel.className = 'text-[10px] text-zinc-500 uppercase'; progLabel.textContent = 'Prog'; bar.appendChild(progLabel);
+  [[0, 4, 5, 3, '1-5-6-4'], [0, 5, 3, 4, '1-6-4-5'], [5, 3, 0, 4, '6-4-1-5']].forEach(([a, b2, c, d, label]) => {
+    const b = document.createElement('button');
+    b.className = 'h-6 px-2 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-[11px]';
+    b.textContent = label;
+    b.onclick = () => {
+      const chords = soDiaChords(); if (!chords.length) return;
+      [a, b2, c, d].forEach((deg, i) => { const ch = chords[deg]; if (ch) soInsertChord(ch.notes, i * 4, 3); });
+      drawPianoNotes();
+    };
+    bar.appendChild(b);
+  });
+}
+function soInsertChord(notes, stepOff, len) {
+  const step = patternPage * 16 + stepOff;
+  notes.forEach(n => {
+    const idx = pianoPattern.findIndex(p => p.step === step && p.note === n && p.track === currentPianoTrack);
+    if (idx > -1) pianoPattern.splice(idx, 1);
+    pianoPattern.push({ step, note: n, vel: 0.9, track: currentPianoTrack, len });
+  });
+  drawPianoNotes();
+}
+
+/* Snap placed notes to the scale; dim out-of-scale rows. */
+const _soToggleNote = toggleNote;
+toggleNote = function (step, note) {
+  if (soSnap) note = soNearestScaleNote(note);
+  _soToggleNote(step, note);
+};
+const _soRenderPiano = renderPiano;
+renderPiano = function () {
+  _soRenderPiano();
+  const sc = soScaleIntervals();
+  if (sc.length === 12 || !soSnap) return;
+  const pcs = soScalePcs();
+  document.querySelectorAll('#pianoGrid > div').forEach(cell => {
+    if (cell.dataset.note === undefined || cell.dataset.step === undefined) return;
+    const n = +cell.dataset.note;
+    const pc = (((60 + n - soKeyRoot) % 12) + 12) % 12;
+    if (!pcs.includes(pc)) cell.classList.add('piano-cell-oos');
+  });
+  [...document.querySelectorAll('#pianoKeys > div')].forEach((k, i) => {
+    const n = NOTES - 1 - i;
+    const pc = (((60 + n - soKeyRoot) % 12) + 12) % 12;
+    k.style.opacity = pcs.includes(pc) ? '' : '0.35';
+  });
+};
+
+/* ================= 3. Quantization + MIDI record (STO) ================= */
+let soRecMidi = false;
+function soQuantGrid() { const q = $('#soQuant'); return q ? +q.value : 0; }
+function soQuantizeStep(step) { // STO: snap a step position to the grid
+  const g = soQuantGrid(); if (!g) return step;
+  return soClamp(Math.round(step / g) * g, 0, 127);
+}
+SO.quantizeStep = soQuantizeStep;
+function soQuantizeCurrentTrack() {
+  const g = soQuantGrid();
+  if (!g) { toast('Pick a quantize grid first'); return; }
+  let n = 0;
+  pianoPattern.forEach(p => {
+    if (p.track !== currentPianoTrack) return;
+    const q = soQuantizeStep(p.step);
+    if (q !== p.step) { p.step = q; n++; }
+  });
+  drawPianoNotes();
+  toast(n ? 'Quantized ' + n + ' note' + (n > 1 ? 's' : '') : 'Already on the grid');
+}
+const _soOnMidi = onMidi;
+onMidi = function (e) {
+  const [st, note, vel] = e.data;
+  if ((st & 0xf0) === 0x90 && vel > 0 && soRecMidi && isPlaying) {
+    const absStep = playMode === 'song' ? globalStep : currentStep;
+    const step = soQuantizeStep(absStep);
+    let n = note - 60;
+    if (soSnap) n = soNearestScaleNote(n);
+    n = soClamp(n, 0, NOTES - 1);
+    const idx = pianoPattern.findIndex(p => p.step === step && p.note === n && p.track === currentPianoTrack);
+    if (idx === -1) pianoPattern.push({ step, note: n, vel: vel / 127, track: currentPianoTrack, len: 1 });
+    drawPianoNotes();
+  }
+  _soOnMidi(e);
+};
+
+/* ================= 4. Tap tempo (Hum prototype) ================= */
+let soTaps = [];
+function soBuildTapTempo() {
+  const bpmEl = $('#bpm'); if (!bpmEl || $('#soTapBtn')) return;
+  const btn = document.createElement('button');
+  btn.id = 'soTapBtn';
+  btn.className = 'h-7 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs';
+  btn.textContent = 'Tap';
+  btn.title = 'Tap to set tempo';
+  btn.onclick = () => {
+    const now = performance.now();
+    soTaps.push(now); soTaps = soTaps.filter(t => now - t < 4000);
+    if (soTaps.length < 2) return;
+    const iv = [];
+    for (let i = 1; i < soTaps.length; i++) iv.push(soTaps[i] - soTaps[i - 1]);
+    iv.sort((a, b) => a - b);
+    const ms = iv[Math.floor(iv.length / 2)]; // median, like the Hum tap
+    let b = 60000 / ms;
+    while (b < 60) b *= 2; while (b > 200) b /= 2;
+    bpm = Math.round(b); bpmEl.value = bpm;
+  };
+  bpmEl.parentNode.insertBefore(btn, bpmEl.nextSibling);
+}
+
+/* ================= 5. Auto-tune (Sounding Things Out) ================= */
+/* The modulated-delay pitch shifter from STO's buildTrackChain.setTune,
+   ported to an AudioWorklet so it can live in a track's plugin chain:
+   s = 2^(cents/1200); LFO freq f = clamp(|s-1|/D, .2, 9); delay time is
+   swept D/2 ± D/2 by a sawtooth, sign flipped when s < 1. */
+workletSources['bf-autotune'] = `
+class AutoTune extends AudioWorkletProcessor {
+  static get parameterDescriptors() {
+    return [
+      { name: 'amount', defaultValue: 0.6, minValue: 0, maxValue: 1 },
+      { name: 'cents', defaultValue: 0, minValue: -100, maxValue: 100 },
+    ];
+  }
+  constructor() { super(); this.buf = new Float32Array(4096); this.w = 0; this.phase = 0; }
+  process(inputs, outputs, params) {
+    const inp = inputs[0][0], out = outputs[0][0];
+    if (!inp || !out) return true;
+    const amount = params.amount[0], cents = params.cents[0];
+    const D = 0.012, s = Math.pow(2, cents / 1200);
+    const f = Math.min(9, Math.max(0.2, Math.abs(s - 1) / D));
+    const sign = s >= 1 ? 1 : -1;
+    for (let i = 0; i < inp.length; i++) {
+      this.buf[this.w] = inp[i];
+      this.phase += f / sampleRate; if (this.phase >= 1) this.phase -= 1;
+      const saw = 2 * this.phase - 1;
+      const dly = (D / 2 + (D / 2) * saw * sign) * sampleRate;
+      let rp = this.w - dly; while (rp < 0) rp += 4096;
+      const i0 = Math.floor(rp), frac = rp - i0;
+      const a = this.buf[i0 % 4096], b = this.buf[(i0 + 1) % 4096];
+      const shifted = a + (b - a) * frac;
+      out[i] = inp[i] * (1 - amount) + shifted * amount;
+      this.w = (this.w + 1) % 4096;
+    }
+    return true;
+  }
+}
+registerProcessor('bf-autotune', AutoTune);
+`;
+BUILTIN_PLUGINS['autotune'] = {
+  name: 'AutoTune', desc: 'Stay-in-key pitch correction',
+  wasmBase64: 'AGFzbQEAAAABCAJgAn9/AX8DAgEABwcBA2FkZAAACgkBBwAgACABags=',
+  processor: 'bf-autotune',
+  params: [{ id: 'amount', name: 'Amount', min: 0, max: 1, step: 0.01, default: 0.6 }],
+};
+
+/* Live correction loop — STO startTuneLoop, reading an analyser tapped on
+   the track input and steering the plugin's cents param toward the key. */
+const soTuneLoops = {};
+/* Live pitch detection — STO's detectPitch had a broken autocorrelation
+   (it multiplied x[i] by a running sum instead of x[i+lag]), so it returned
+   nonsense on pure tones (140 Hz for a 440 Hz sine). This is the correct
+   autocorrelation from STO's own detectPitchFast, with the live loop's
+   RMS gate and frequency range. */
+function soDetectPitch(data, sr) {
+  const N = data.length;
+  let rms = 0; for (let i = 0; i < N; i++) rms += data[i] * data[i];
+  rms = Math.sqrt(rms / N); if (rms < 0.012) return null;
+  let e0 = 0; for (let i = 0; i < N; i++) e0 += data[i] * data[i];
+  if (e0 <= 0) return null;
+  const minLag = Math.max(2, Math.floor(sr / 1200)), maxLag = Math.min(N - 2, Math.ceil(sr / 50));
+  const corr = lag => { let s = 0; for (let i = 0; i < N - lag; i++) s += data[i] * data[i + lag]; return s / e0; };
+  let bestLag = -1, bestVal = 0.3;
+  for (let lag = minLag; lag <= maxLag; lag++) { const v = corr(lag); if (v > bestVal) { bestVal = v; bestLag = lag; } }
+  if (bestLag < 0) return null;
+  const y0 = corr(bestLag - 1), y1 = bestVal, y2 = corr(bestLag + 1), den = (y0 - 2 * y1 + y2);
+  const shift = den !== 0 ? 0.5 * (y0 - y2) / den : 0;
+  const f = sr / (bestLag + soClamp(shift, -1, 1));
+  return (f > 50 && f < 1200) ? f : null;
+}
+/* Host v7 calls updatePluginRack() from loadBuiltIn but never defines it,
+   so every plugin load threw after chaining (no window, no toast). The rack
+   renderer is renderPluginRack — alias it. */
+function updatePluginRack() { renderPluginRack(); }
+
+const _soLoadBuiltIn = loadBuiltIn;
+loadBuiltIn = async function (trackId, slot, key) {
+  const loopKey = trackId + ':' + slot;
+  const old = soTuneLoops[loopKey];
+  if (old) {
+    clearInterval(old.timer);
+    if (old.analyser && tracks[trackId]) { try { tracks[trackId].input.disconnect(old.analyser); } catch (e) {} }
+    delete soTuneLoops[loopKey];
+  }
+  const r = await _soLoadBuiltIn(trackId, slot, key);
+  if (key === 'autotune') {
+    const node = tracks[trackId] && tracks[trackId].pluginNodes[slot];
+    if (node && audioCtx) {
+      const an = audioCtx.createAnalyser(); an.fftSize = 2048;
+      tracks[trackId].input.connect(an);
+      const buf = new Float32Array(2048);
+      const timer = setInterval(() => {
+        if (!node || !tracks[trackId]) return;
+        an.getFloatTimeDomainData(buf);
+        const f = soDetectPitch(buf, audioCtx.sampleRate);
+        const centsParam = node.parameters.get('cents');
+        if (!f) { centsParam.setTargetAtTime(0, audioCtx.currentTime, 0.05); return; }
+        const m = 69 + 12 * Math.log2(f / 440);
+        const near = soNearestScaleMidi(Math.round(m));
+        centsParam.setTargetAtTime((near - m) * 100, audioCtx.currentTime, 0.05);
+      }, 110);
+      soTuneLoops[loopKey] = { timer, analyser: an };
+    }
+  }
+  return r;
+};
+
+/* Offline hard-tune for a mic take — STO hardTuneBuffer, snapped to the
+   session key/scale instead of always major. Async with yields (the pitch
+   scan is heavy on long takes). */
+function soDetectPitchFast(data, sr) {
+  const N = data.length; let rms = 0; for (let i = 0; i < N; i++) rms += data[i] * data[i];
+  rms = Math.sqrt(rms / N); if (rms < 0.015) return null;
+  let e0 = 0; for (let i = 0; i < N; i++) e0 += data[i] * data[i];
+  if (e0 <= 0) return null;
+  const minLag = Math.max(2, Math.floor(sr / 1200)), maxLag = Math.min(N - 2, Math.ceil(sr / 50));
+  const corr = lag => { let s = 0; for (let i = 0; i < N - lag; i++) s += data[i] * data[i + lag]; return s / e0; };
+  let bestLag = -1, bestVal = 0.3;
+  for (let lag = minLag; lag <= maxLag; lag++) { const v = corr(lag); if (v > bestVal) { bestVal = v; bestLag = lag; } }
+  if (bestLag < 0) return null;
+  const y0 = corr(bestLag - 1), y1 = bestVal, y2 = corr(bestLag + 1), den = (y0 - 2 * y1 + y2);
+  const shift = den !== 0 ? 0.5 * (y0 - y2) / den : 0;
+  return sr / (bestLag + soClamp(shift, -1, 1));
+}
+async function soHardTuneBuffer(buf) {
+  const sr = buf.sampleRate, nCh = buf.numberOfChannels, len = buf.length;
+  const N = 1024, hop = 256, nWin = Math.ceil(len / hop);
+  const in0 = buf.getChannelData(0);
+  const ratios = new Float32Array(nWin), win = new Float32Array(N);
+  const targetPcs = soScalePcs();
+  for (let w = 0; w < nWin; w++) {
+    const pos = w * hop;
+    for (let i = 0; i < N; i++) win[i] = (pos + i < len) ? in0[pos + i] : 0;
+    const f = soDetectPitchFast(win, sr);
+    if (!f) { ratios[w] = 1; }
+    else {
+      const m = Math.round(69 + 12 * Math.log2(f / 440));
+      const pc = ((m % 12) + 12) % 12;
+      let best = targetPcs[0], bd = 99;
+      for (const tp of targetPcs) { let d = Math.abs(tp - pc); d = Math.min(d, 12 - d); if (d < bd) { bd = d; best = tp; } }
+      let diff = best - pc; if (diff > 6) diff -= 12; if (diff < -6) diff += 12;
+      ratios[w] = soClamp(Math.pow(2, diff / 12), 0.5, 2);
+    }
+    if (w % 64 === 0) await new Promise(r => setTimeout(r, 0));
+  }
+  const hann = new Float32Array(N), wsum = new Float32Array(len);
+  for (let i = 0; i < N; i++) hann[i] = 0.5 * (1 - Math.cos(2 * Math.PI * i / N));
+  for (let w = 0; w < nWin; w++) { const pos = w * hop; for (let i = 0; i < N; i++) { const o = pos + i; if (o < len) wsum[o] += hann[i]; } }
+  const out = audioCtx.createBuffer(nCh, len, sr);
+  for (let ch = 0; ch < nCh; ch++) {
+    const inch = buf.getChannelData(ch), outch = out.getChannelData(ch);
+    for (let w = 0; w < nWin; w++) {
+      const r = ratios[w], pos = w * hop;
+      for (let i = 0; i < N; i++) {
+        const p = (pos + i) * r, i0 = Math.floor(p), fr = p - i0, o = pos + i;
+        if (o >= len) break;
+        let v = 0;
+        if (i0 >= 0 && i0 + 1 < len) v = inch[i0] * (1 - fr) + inch[i0 + 1] * fr;
+        else if (i0 >= 0 && i0 < len) v = inch[i0];
+        outch[o] += v * hann[i];
+      }
+    }
+    for (let i = 0; i < len; i++) if (wsum[i] > 1e-4) outch[i] /= wsum[i];
+  }
+  return out;
+}
+let soTuneOrig = null;
+const _soRenderMixer = renderMixer;
+renderMixer = function () {
+  _soRenderMixer();
+  document.querySelectorAll('#mixer > div').forEach(st => {
+    if (!st.textContent.includes('AUDIO REC')) return;
+    if (st.querySelector('[data-so-tune]')) return;
+    const row = document.createElement('div');
+    row.className = 'flex items-center gap-2 mt-2';
+    row.setAttribute('data-so-tune', '1');
+    row.innerHTML =
+      '<button class="h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs" data-so-hardtune>Hard-tune</button>' +
+      '<button class="h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs hidden" data-so-tuneundo>Undo</button>' +
+      '<span class="text-[10px] text-zinc-500">Snaps the take to the key</span>';
+    st.appendChild(row);
+    row.querySelector('[data-so-hardtune]').onclick = async () => {
+      if (!customBuffers['audio_in']) { toast('Record a take first'); return; }
+      const btn = row.querySelector('[data-so-hardtune]');
+      btn.textContent = 'Tuning…'; btn.disabled = true;
+      try {
+        soTuneOrig = customBuffers['audio_in'];
+        customBuffers['audio_in'] = await soHardTuneBuffer(soTuneOrig);
+        row.querySelector('[data-so-tuneundo]').classList.remove('hidden');
+        toast('Take hard-tuned to the key');
+      } catch (e) { toast('Hard-tune failed'); }
+      btn.textContent = 'Hard-tune'; btn.disabled = false;
+    };
+    row.querySelector('[data-so-tuneundo]').onclick = () => {
+      if (soTuneOrig) { customBuffers['audio_in'] = soTuneOrig; soTuneOrig = null; row.querySelector('[data-so-tuneundo]').classList.add('hidden'); toast('Take restored'); }
+    };
+  });
+};
+
+/* ================= 6. Master scope (Sounding Things Out) ================= */
+let soScopeAnalyser = null, soScopeMode = 'wave';
+function soBuildScope() {
+  const mixer = $('#mixer'); if (!mixer || $('#soScope')) return;
+  const card = document.createElement('div');
+  card.className = 'mb-4 p-3 rounded-2xl bg-zinc-950/70 border border-zinc-900';
+  card.innerHTML = '<div class="flex items-center gap-2 mb-2"><h3 class="font-semibold text-sm">Master</h3>' +
+    '<button data-so-scope="wave" class="h-6 px-2 rounded-md bg-zinc-800 text-white text-[11px]">Wave</button>' +
+    '<button data-so-scope="spectro" class="h-6 px-2 rounded-md bg-zinc-900 text-zinc-400 text-[11px]">Spectrogram</button></div>' +
+    '<canvas id="soScope" class="w-full rounded-lg bg-black" height="72"></canvas>';
+  mixer.parentNode.insertBefore(card, mixer);
+  card.querySelectorAll('[data-so-scope]').forEach(b => b.onclick = () => {
+    soScopeMode = b.dataset.soScope;
+    card.querySelectorAll('[data-so-scope]').forEach(x => {
+      const on = x.dataset.soScope === soScopeMode;
+      x.className = 'h-6 px-2 rounded-md text-[11px] ' + (on ? 'bg-zinc-800 text-white' : 'bg-zinc-900 text-zinc-400');
+    });
+  });
+  requestAnimationFrame(soScopeLoop);
+}
+function soScopeLoop() {
+  requestAnimationFrame(soScopeLoop);
+  const cv = $('#soScope'); if (!cv) return;
+  const tab = $('#tab-mixer'); if (!tab || tab.classList.contains('hidden')) return;
+  if (audioCtx && masterGain && !soScopeAnalyser) {
+    soScopeAnalyser = audioCtx.createAnalyser(); soScopeAnalyser.fftSize = 2048;
+    masterGain.connect(soScopeAnalyser);
+  }
+  const ctx = cv.getContext('2d');
+  if (cv.width !== (cv.clientWidth || 600)) cv.width = cv.clientWidth || 600;
+  const W = cv.width, H = cv.height;
+  if (!soScopeAnalyser) {
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#52525b'; ctx.font = '11px sans-serif'; ctx.fillText('Start audio to see the master bus', 10, 20);
+    return;
+  }
+  if (soScopeMode === 'wave') {
+    const data = new Uint8Array(soScopeAnalyser.fftSize);
+    soScopeAnalyser.getByteTimeDomainData(data);
+    ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
+    ctx.strokeStyle = '#34d399'; ctx.lineWidth = 1.5; ctx.beginPath();
+    for (let x = 0; x < W; x++) {
+      const v = data[Math.floor(x / W * data.length)] / 128 - 1;
+      const y = H / 2 + v * H * 0.45;
+      x === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  } else {
+    const data = new Uint8Array(soScopeAnalyser.frequencyBinCount);
+    soScopeAnalyser.getByteFrequencyData(data);
+    const img = ctx.getImageData(1, 0, W - 1, H); ctx.putImageData(img, 0, 0);
+    for (let y = 0; y < H; y++) {
+      const v = data[Math.floor((1 - y / H) * data.length)] / 255;
+      ctx.fillStyle = v > 0.05 ? 'hsl(' + Math.round(160 + v * 160) + ',80%,' + Math.round(20 + v * 50) + '%)' : '#000';
+      ctx.fillRect(W - 1, H - 1 - y, 1, 1);
+    }
+  }
+}
+
+/* ================= 7. Jam — Sounding Things Out multiplayer ================= */
+const SO_VIBES = [
+  { id: 'dreamy', name: 'Dreamy', key: 'A', bpm: 92 },
+  { id: 'hype', name: 'Hype', key: 'E', bpm: 128 },
+  { id: 'moody', name: 'Moody', key: 'D', bpm: 76 },
+  { id: 'funky', name: 'Funky', key: 'G', bpm: 104 },
+  { id: 'tender', name: 'Tender', key: 'C', bpm: 84 },
+  { id: 'wild', name: 'Wild', key: 'F#', bpm: 140 },
+];
+const SOJ = {
+  mode: 'local', fb: null,
+  me: { uid: '', name: '' },
+  session: null, sessions: [], presence: [], chat: {},
+  lastPublishedAt: 0, applyingRemote: false, musicHash: '',
+  unsub: null, chatRef: null, presRef: null, pollTimer: null, sessionsHash: '',
+};
+SO.jam = SOJ;
+
+function soJamInit() {
+  try {
+    const saved = JSON.parse(localStorage.getItem('so-me') || 'null');
+    if (saved && saved.uid) SOJ.me = saved;
+    else { SOJ.me = { uid: soUid(), name: '' }; localStorage.setItem('so-me', JSON.stringify(SOJ.me)); }
+  } catch (e) { SOJ.me = { uid: soUid(), name: '' }; }
+  SOJ.sessions = soJamLoadLocal();
+  const jamBtn = document.querySelector('[data-tab="jam"]');
+  if (jamBtn) jamBtn.addEventListener('click', () => renderJam());
+  renderJam();
+  soJamInitFirebase();
+}
+function soJamLoadLocal() { try { return JSON.parse(localStorage.getItem('so-sessions-local') || '[]'); } catch (e) { return []; } }
+function soJamSaveLocal() { try { localStorage.setItem('so-sessions-local', JSON.stringify(SOJ.sessions.filter(s => !s._remote))); } catch (e) {} }
+function soJamSaveMe() { try { localStorage.setItem('so-me', JSON.stringify(SOJ.me)); } catch (e) {} }
+function soJamNet(st) {
+  const dot = $('#jamNetDot'); if (dot) dot.className = 'w-2 h-2 rounded-full ' + (st === 'live' ? 'bg-emerald-400' : 'bg-zinc-600');
+  const label = $('#jamStatus'); if (label) label.textContent = st === 'live' ? 'Live sync' : 'Offline — local session only';
+}
+function soJamDoc(s) { const c = Object.assign({}, s); delete c._remote; return c; }
+function soJamSessionWrite(s) {
+  if (!SOJ.fb) return;
+  SOJ.fb.db.collection('so_sessions').doc(s.id).set(Object.assign(soJamDoc(s), { updatedAt: Date.now() }), { merge: true }).catch(() => {});
+}
+
+async function soJamInitFirebase() {
+  const cfg = window.FIREBASE_CONFIG;
+  if (!cfg || !cfg.apiKey || String(cfg.apiKey).includes('PASTE')) { soJamNet('offline'); return; }
+  try {
+    await soLoadScript('https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js');
+    await soLoadScript('https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js');
+    await soLoadScript('https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore-compat.js');
+    await soLoadScript('https://www.gstatic.com/firebasejs/10.12.0/firebase-database-compat.js');
+    firebase.initializeApp(cfg);
+    await firebase.auth().signInAnonymously();
+    const u = firebase.auth().currentUser; if (u) SOJ.me.uid = u.uid;
+    SOJ.fb = { db: firebase.firestore(), rtdb: firebase.database() };
+    SOJ.mode = 'live';
+    soJamNet('live');
+    SOJ.fb.db.collection('so_sessions').orderBy('updatedAt', 'desc').limit(20).onSnapshot(qs => {
+      const remote = []; qs.forEach(d => remote.push(Object.assign({ id: d.id, _remote: true }, d.data())));
+      const local = SOJ.sessions.filter(s => !s._remote);
+      SOJ.sessions = [...remote, ...local];
+      // Only re-render the lobby; an open session keeps its own subscription
+      // so a chat draft is never wiped by a remote update.
+      if (!SOJ.session) {
+        const h = JSON.stringify(SOJ.sessions.map(s => s.id + ':' + (s.updatedAt || 0)));
+        if (h !== SOJ.sessionsHash) { SOJ.sessionsHash = h; renderJam(); }
+      }
+    });
+    const pd = await SOJ.fb.db.collection('so_profiles').doc(SOJ.me.uid).get();
+    if (pd.exists && pd.data().name) { SOJ.me.name = pd.data().name; soJamSaveMe(); renderJam(); }
+  } catch (e) { console.warn('firebase off', e); soJamNet('offline'); }
+}
+
+function soJamCur() { return SOJ.session ? SOJ.sessions.find(s => s.id === SOJ.session) : null; }
+function renderJam() {
+  const body = $('#jamBody'); if (!body) return;
+  const s = soJamCur();
+  if (!s) { renderJamLobby(body); return; }
+  renderJamSession(body, s);
+}
+function renderJamLobby(body) {
+  body.innerHTML = '<div class="space-y-3">' +
+    '<div class="flex items-center gap-2 flex-wrap"><label class="text-xs text-zinc-400">Your name</label>' +
+    '<input id="soJamName" class="h-8 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-sm w-40" placeholder="Player" value="' + soEsc(SOJ.me.name) + '"></div>' +
+    '<div class="p-3 rounded-xl bg-zinc-900/60 border border-zinc-800 space-y-2">' +
+      '<div class="text-sm font-semibold">New session</div>' +
+      '<div class="flex items-center gap-2 flex-wrap">' +
+        '<input id="soJamNewName" class="h-8 px-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm flex-1 min-w-[140px]" placeholder="Session name">' +
+        '<select id="soJamVibe" class="h-8 px-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm">' + SO_VIBES.map(v => '<option value="' + v.id + '">' + v.name + ' · ' + v.bpm + ' BPM · ' + v.key + '</option>').join('') + '</select>' +
+        '<select id="soJamDoor" class="h-8 px-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm"><option value="open">Door: Open</option><option value="recording">Door: Recording</option></select>' +
+        '<select id="soJamPolicy" class="h-8 px-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm"><option value="open">Join: Open</option><option value="vote">Join: Vote</option><option value="locked">Join: Locked</option></select>' +
+        '<button id="soJamCreate" class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-sm font-medium">Create</button>' +
+      '</div></div>' +
+    '<div id="soJamList" class="space-y-2"></div></div>';
+  const nameInput = body.querySelector('#soJamName');
+  nameInput.onchange = () => {
+    SOJ.me.name = nameInput.value.trim(); soJamSaveMe();
+    if (SOJ.fb) SOJ.fb.db.collection('so_profiles').doc(SOJ.me.uid).set({ name: SOJ.me.name }, { merge: true }).catch(() => {});
+  };
+  body.querySelector('#soJamCreate').onclick = () => {
+    const name = body.querySelector('#soJamNewName').value.trim() || 'Untitled session';
+    soJamCreate({ name, vibe: body.querySelector('#soJamVibe').value, door: body.querySelector('#soJamDoor').value, policy: body.querySelector('#soJamPolicy').value });
+  };
+  const list = body.querySelector('#soJamList');
+  if (!SOJ.sessions.length) { list.innerHTML = '<p class="text-xs text-zinc-500">No sessions yet — open the first door.</p>'; return; }
+  [...SOJ.sessions].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).forEach(sess => {
+    const member = sess.members.includes(SOJ.me.uid);
+    const d = document.createElement('div');
+    d.className = 'flex items-center gap-3 p-3 rounded-xl bg-zinc-900/60 border border-zinc-800';
+    d.innerHTML = '<div class="w-2.5 h-2.5 rounded-full shrink-0 ' + (sess.door === 'open' ? 'bg-emerald-400' : 'bg-red-500') + '"></div>' +
+      '<div class="flex-1 min-w-0"><div class="font-medium text-sm truncate">' + soEsc(sess.name) + '</div>' +
+      '<div class="text-[11px] text-zinc-500">' + soEsc(sess.desc || '') + ' · ' + sess.members.length + ' in · ' + sess.policy + '</div></div>' +
+      '<button class="h-8 px-3 rounded-lg text-sm ' + (member ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-zinc-800 hover:bg-zinc-700 border border-zinc-700') + '">' + (member ? 'Enter' : ((sess.door === 'open' && sess.policy === 'open') ? 'Join' : 'Knock')) + '</button>';
+    d.querySelector('button').onclick = () => soJamRequestJoin(sess.id);
+    list.appendChild(d);
+  });
+}
+function renderJamSession(body, s) {
+  const vibe = SO_VIBES.find(v => v.id === s.vibe) || {};
+  body.innerHTML = '<div class="space-y-3">' +
+    '<div class="flex items-center gap-2 flex-wrap">' +
+      '<div class="w-2.5 h-2.5 rounded-full ' + (s.door === 'open' ? 'bg-emerald-400' : 'bg-red-500') + '"></div>' +
+      '<div class="font-semibold">' + soEsc(s.name) + '</div>' +
+      '<span class="text-xs text-zinc-500">' + soEsc(vibe.name || '') + ' · ' + s.bpm + ' BPM · key of ' + soEsc(s.keyName || '') + ' · ' + s.policy + '</span>' +
+      '<span class="text-xs ' + (SOJ.mode === 'live' ? 'text-emerald-400' : 'text-zinc-500') + '">' + (SOJ.mode === 'live' ? 'Synced' : 'Local only') + '</span>' +
+      '<div class="flex-1"></div>' +
+      '<button id="soJamLeave" class="h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Leave</button>' +
+    '</div>' +
+    '<div id="soJamMembers" class="flex items-center gap-2 flex-wrap text-xs"></div>' +
+    '<div id="soJamReqs" class="space-y-2"></div>' +
+    '<div class="p-3 rounded-xl bg-zinc-900/60 border border-zinc-800">' +
+      '<div class="text-sm font-semibold mb-2">Chat</div>' +
+      '<div id="soJamChat" class="space-y-1 max-h-40 overflow-auto text-sm"></div>' +
+      '<div class="flex gap-2 mt-2"><input id="soJamChatIn" class="h-8 px-2 rounded-lg bg-zinc-950 border border-zinc-800 text-sm flex-1" placeholder="Say something">' +
+      '<button id="soJamChatSend" class="h-8 px-3 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-sm">Send</button></div>' +
+    '</div></div>';
+  body.querySelector('#soJamLeave').onclick = () => soJamLeave();
+  const send = () => {
+    const inp = body.querySelector('#soJamChatIn'); const text = inp.value.trim(); if (!text) return;
+    soJamChatPush({ uid: SOJ.me.uid, name: SOJ.me.name || 'Player', text, ts: Date.now() });
+    inp.value = '';
+  };
+  body.querySelector('#soJamChatSend').onclick = send;
+  body.querySelector('#soJamChatIn').onkeydown = e => { if (e.key === 'Enter') send(); };
+  soJamRenderMembers(s); soJamRenderChat(s); soJamRenderReqs(s);
+}
+function soJamPersonName(id) {
+  if (id === SOJ.me.uid) return SOJ.me.name || 'You';
+  const p = SOJ.presence.find(p => p.uid === id);
+  return (p && p.name) || 'Guest';
+}
+function soJamRenderMembers(s) {
+  const el = $('#soJamMembers'); if (!el) return;
+  el.innerHTML = s.members.map(m => '<span class="px-2 py-1 rounded-full bg-zinc-800 border border-zinc-700">' + soEsc(soJamPersonName(m)) + '</span>').join('') || '<span class="text-zinc-500">No members</span>';
+}
+function soJamRenderChat(s) {
+  const el = $('#soJamChat'); if (!el) return;
+  const msgs = (SOJ.chat[s.id] || []).slice(-30);
+  el.innerHTML = msgs.map(m => '<div><span class="text-zinc-400">' + soEsc(m.name) + ':</span> ' + soEsc(m.text) + '</div>').join('') || '<div class="text-zinc-500 text-xs">No messages yet.</div>';
+  el.scrollTop = el.scrollHeight;
+}
+function soJamRenderReqs(s) {
+  const el = $('#soJamReqs'); if (!el) return;
+  el.innerHTML = '';
+  (s.joinReq || []).forEach(r => {
+    const yN = s.members.filter(m => r.votes[m]).length, nN = s.members.filter(m => r.votes[m] === false).length;
+    const d = document.createElement('div');
+    d.className = 'flex items-center gap-2 text-xs p-2 rounded-lg bg-zinc-900/60 border border-zinc-800';
+    d.innerHTML = '<span>' + soEsc(soJamPersonName(r.uid)) + ' is knocking… (' + yN + ' yes / ' + nN + ' no)</span>' +
+      '<button class="h-6 px-2 rounded bg-emerald-600 text-white" data-y="1">Let in</button>' +
+      '<button class="h-6 px-2 rounded bg-zinc-800 border border-zinc-700" data-n="1">Not now</button>';
+    d.querySelector('[data-y]').onclick = () => soJamCastVote(s, r.uid, true);
+    d.querySelector('[data-n]').onclick = () => soJamCastVote(s, r.uid, false);
+    el.appendChild(d);
+  });
+}
+
+function soJamCreate({ name, vibe, door, policy }) {
+  const v = SO_VIBES.find(x => x.id === vibe) || SO_VIBES[0];
+  const s = {
+    id: soUid(), name, vibe: v.id, keyName: v.key, key: SO_NOTES12.indexOf(v.key), bpm: v.bpm,
+    door, policy, creator: SOJ.me.uid, members: [SOJ.me.uid], joinReq: [],
+    desc: v.name + ' · ' + v.bpm + ' BPM · key of ' + v.key, createdAt: Date.now(),
+    music: soJamMusicState(),
+  };
+  SOJ.sessions.unshift(s); soJamSaveLocal(); soJamSessionWrite(s);
+  soJamEnter(s.id);
+  toast('Session open — green light');
+}
+function soJamMusicState() {
+  return {
+    bpm, timeSig, key: soKeyRoot,
+    scale: $('#scale') ? $('#scale').value : 'Chromatic',
+    pattern, pianoPattern, updatedAt: Date.now(),
+  };
+}
+function soJamEnter(id) {
+  const s = SOJ.sessions.find(x => x.id === id); if (!s) return;
+  SOJ.session = id;
+  try { SOJ.chat[id] = JSON.parse(localStorage.getItem('so-chat-' + id) || '[]'); } catch (e) { SOJ.chat[id] = []; }
+  soJamApplyMusic(s.music);
+  renderJam();
+  soJamSubscribeSession();
+  soJamStartMusicPoll();
+}
+function soJamApplyMusic(m) {
+  if (!m) return;
+  SOJ.applyingRemote = true;
+  try {
+    if (typeof m.bpm === 'number') { bpm = m.bpm; const b = $('#bpm'); if (b) b.value = bpm; }
+    if (typeof m.timeSig === 'number') { timeSig = m.timeSig; const t = $('#timeSig'); if (t) t.value = String(m.timeSig); }
+    if (typeof m.key === 'number') { soKeyRoot = m.key; const k = $('#soKey'); if (k) k.value = String(m.key); }
+    if (typeof m.scale === 'string') { const sc = $('#scale'); if (sc && SO_SCALES[m.scale]) sc.value = m.scale; }
+    if (Array.isArray(m.pattern)) pattern = m.pattern;
+    if (Array.isArray(m.pianoPattern)) pianoPattern = m.pianoPattern;
+    renderSequencer(); drawPianoNotes(); renderPiano(); renderChordBar();
+  } finally { SOJ.applyingRemote = false; }
+  SOJ.musicHash = soJamMusicHash();
+}
+function soJamMusicHash() {
+  try { return JSON.stringify({ bpm, timeSig, key: soKeyRoot, scale: $('#scale') ? $('#scale').value : 'Chromatic', pattern, pianoPattern }); } catch (e) { return ''; }
+}
+function soJamPublishMusic() {
+  const s = soJamCur(); if (!s || SOJ.mode !== 'live' || SOJ.applyingRemote) return;
+  const m = soJamMusicState();
+  SOJ.lastPublishedAt = m.updatedAt;
+  s.music = m;
+  soJamSessionWrite(s);
+}
+function soJamStartMusicPoll() {
+  clearInterval(SOJ.pollTimer);
+  SOJ.musicHash = soJamMusicHash();
+  SOJ.pollTimer = setInterval(() => {
+    if (!SOJ.session || SOJ.mode !== 'live' || SOJ.applyingRemote) return;
+    const h = soJamMusicHash();
+    if (h !== SOJ.musicHash) { SOJ.musicHash = h; soJamPublishMusic(); }
+  }, 1000);
+}
+function soJamSubscribeSession() {
+  if (SOJ.unsub) { SOJ.unsub(); SOJ.unsub = null; }
+  if (SOJ.chatRef) { SOJ.chatRef.off(); SOJ.chatRef = null; }
+  if (SOJ.presRef) { SOJ.presRef.off(); SOJ.presRef = null; }
+  const s = soJamCur(); if (!s) return;
+  if (SOJ.mode !== 'live' || !SOJ.fb) return;
+  SOJ.unsub = SOJ.fb.db.collection('so_sessions').doc(s.id).onSnapshot(doc => {
+    if (!doc.exists) return;
+    const data = doc.data();
+    const idx = SOJ.sessions.findIndex(x => x.id === s.id);
+    if (idx > -1) SOJ.sessions[idx] = Object.assign({ id: s.id, _remote: true }, data);
+    const cur = soJamCur(); if (!cur) return;
+    if (cur.music && cur.music.updatedAt && cur.music.updatedAt !== SOJ.lastPublishedAt) soJamApplyMusic(cur.music);
+    soJamRenderMembers(cur); soJamRenderReqs(cur);
+  });
+  SOJ.presRef = SOJ.fb.rtdb.ref('so_presence/' + s.id);
+  SOJ.presRef.on('value', snap => {
+    const v = snap.val() || {};
+    SOJ.presence = Object.entries(v).map(([id, p]) => ({ uid: id, ...p }));
+    if (soJamCur()) soJamRenderMembers(soJamCur());
+  });
+  const meRef = SOJ.fb.rtdb.ref('so_presence/' + s.id + '/' + SOJ.me.uid);
+  SOJ.fb.rtdb.ref('.info/connected').on('value', snap => {
+    if (snap.val() === true) { meRef.onDisconnect().remove(); meRef.set({ name: SOJ.me.name || 'Player', ts: Date.now() }); }
+  });
+  SOJ.chatRef = SOJ.fb.rtdb.ref('so_chat/' + s.id).limitToLast(30);
+  SOJ.chatRef.on('value', snap => {
+    const v = snap.val() || {};
+    SOJ.chat[s.id] = Object.values(v).sort((a, b) => a.ts - b.ts);
+    if (soJamCur()) soJamRenderChat(soJamCur());
+  });
+}
+function soJamRequestJoin(id) {
+  const s = SOJ.sessions.find(x => x.id === id); if (!s) return;
+  if (s.members.includes(SOJ.me.uid)) { soJamEnter(id); return; }
+  const needsVote = (s.policy === 'locked') || (s.policy === 'vote' && s.door === 'recording');
+  if (!needsVote) { s.members.push(SOJ.me.uid); soJamSaveLocal(); soJamSessionWrite(s); soJamEnter(id); toast('You walked right in'); return; }
+  if ((s.joinReq || []).find(r => r.uid === SOJ.me.uid)) { toast('Already knocking…'); return; }
+  s.joinReq = s.joinReq || []; s.joinReq.push({ uid: SOJ.me.uid, votes: {} });
+  soJamSaveLocal(); soJamSessionWrite(s); renderJam();
+  toast('Knock knock… members are voting');
+}
+function soJamCastVote(s, reqUid, yes) {
+  const r = (s.joinReq || []).find(r => r.uid === reqUid); if (!r || !s.members.includes(SOJ.me.uid)) return;
+  r.votes[SOJ.me.uid] = !!yes;
+  soJamSessionWrite(s);
+  const ms = s.members, yesN = ms.filter(m => r.votes[m]).length, noN = ms.filter(m => r.votes[m] === false).length, voted = yesN + noN;
+  let done = null;
+  if (yesN > ms.length / 2) done = true; else if (noN >= ms.length / 2) done = false;
+  else if (voted === ms.length) { done = yesN === noN ? !!r.votes[s.creator] : yesN > noN; }
+  if (done === true) { s.members.push(reqUid); s.joinReq = s.joinReq.filter(x => x.uid !== reqUid); toast(soJamPersonName(reqUid) + ' was voted in'); }
+  else if (done === false) { s.joinReq = s.joinReq.filter(x => x.uid !== reqUid); toast('The room voted no this time'); }
+  soJamSaveLocal(); soJamSessionWrite(s); renderJam();
+}
+function soJamChatPush(m) {
+  const s = soJamCur(); if (!s) return;
+  if (SOJ.mode === 'live' && SOJ.fb) { SOJ.fb.rtdb.ref('so_chat/' + s.id).push(m); return; }
+  SOJ.chat[s.id] = SOJ.chat[s.id] || []; SOJ.chat[s.id].push(m);
+  try { localStorage.setItem('so-chat-' + s.id, JSON.stringify(SOJ.chat[s.id].slice(-30))); } catch (e) {}
+  soJamRenderChat(s);
+}
+function soJamLeave() {
+  if (SOJ.unsub) { SOJ.unsub(); SOJ.unsub = null; }
+  if (SOJ.chatRef) { SOJ.chatRef.off(); SOJ.chatRef = null; }
+  if (SOJ.presRef) { SOJ.presRef.off(); SOJ.presRef = null; }
+  clearInterval(SOJ.pollTimer);
+  SOJ.session = null; SOJ.presence = [];
+  renderJam();
+}
+
+/* ================= 8. Shared link (mobile "Send to Desktop") ================= */
+/* LZString decompressFromEncodedURIComponent — standard algorithm. The mobile
+   app compresses {v:7, t:tempo, tr:[{n:trackId, s:sound, p:'0101…'}]}. */
+const SO_LZ_URI = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-$';
+function soLzDecompress(length, resetValue, getNextValue) {
+  const dictionary = [];
+  let next = 0, enlargeIn = 4, dictSize = 4, numBits = 3, entry = '', result = [], i, w, bits, resb, maxpower, power, c;
+  const data = { val: getNextValue(0), position: resetValue, index: 1 };
+  for (i = 0; i < 3; i++) dictionary[i] = i;
+  const readBits = num => {
+    let res = 0, p = 1;
+    while (p !== Math.pow(2, num)) {
+      resb = data.val & data.position;
+      data.position >>= 1;
+      if (data.position === 0) { data.position = resetValue; data.val = getNextValue(data.index++); }
+      res |= (resb > 0 ? 1 : 0) * p; p <<= 1;
+    }
+    return res;
+  };
+  bits = readBits(2);
+  switch (next = bits) {
+    case 0: c = String.fromCharCode(readBits(8)); break;
+    case 1: c = String.fromCharCode(readBits(16)); break;
+    case 2: return '';
+  }
+  dictionary[3] = c; w = c; result.push(c);
+  while (true) {
+    if (data.index > length) return '';
+    c = readBits(numBits);
+    switch (c) {
+      case 0: dictionary[dictSize++] = String.fromCharCode(readBits(8)); c = dictSize - 1; enlargeIn--; break;
+      case 1: dictionary[dictSize++] = String.fromCharCode(readBits(16)); c = dictSize - 1; enlargeIn--; break;
+      case 2: return result.join('');
+    }
+    if (enlargeIn === 0) { enlargeIn = Math.pow(2, numBits); numBits++; }
+    if (dictionary[c]) { entry = dictionary[c]; }
+    else if (c === dictSize) { entry = w + w.charAt(0); }
+    else { return null; }
+    result.push(entry);
+    dictionary[dictSize++] = w + entry.charAt(0);
+    enlargeIn--;
+    w = entry;
+    if (enlargeIn === 0) { enlargeIn = Math.pow(2, numBits); numBits++; }
+  }
+}
+function soLzDecompressFromEncodedURIComponent(input) {
+  if (input == null) return '';
+  if (input === '') return null;
+  input = input.replace(/ /g, '+');
+  return soLzDecompress(input.length, 32, index => SO_LZ_URI.indexOf(input.charAt(index)));
+}
+SO.lzDecompress = soLzDecompressFromEncodedURIComponent;
+function soLoadSharedHash() {
+  const h = location.hash || '';
+  if (!h.startsWith('#v7=')) return;
+  try {
+    const raw = soLzDecompressFromEncodedURIComponent(h.slice(4));
+    if (!raw) return;
+    const data = JSON.parse(raw);
+    if (data.v !== 7 || !Array.isArray(data.tr)) return;
+    if (typeof data.t === 'number') { bpm = soClamp(Math.round(data.t), 60, 200); const b = $('#bpm'); if (b) b.value = bpm; }
+    data.tr.forEach(tr => {
+      const idx = trackDefs.findIndex(t => t.id === tr.n);
+      if (idx < 0) return;
+      const bits = String(tr.p || '');
+      for (let s = 0; s < 16 && s < bits.length; s++) pattern[idx][s] = bits[s] === '1' ? 1 : 0;
+      if (typeof tr.s === 'number') sounds[idx] = tr.s;
+    });
+    renderSequencer();
+    toast('Shared pattern loaded');
+  } catch (e) { console.warn('bad share link', e); }
+}
+
+/* ================= Init ================= */
+soBuildSamplePanel();
+soBuildPianoControls();
+soBuildTapTempo();
+soBuildScope();
+renderSampleList();
+soJamInit();
+soLoadSharedHash();
+const _soSaveBtn = $('#savePreset'), _soLoadBtn = $('#loadPreset');
+if (_soSaveBtn) _soSaveBtn.onclick = async () => { await saveProjectDB(); await soSaveExtension(); };
+if (_soLoadBtn) _soLoadBtn.onclick = async () => { await loadProjectDB(); await soLoadExtension(); };
+const _soRecMic = $('#recMicBtn');
+if (_soRecMic && _soRecMic.onclick) {
+  const _soOrigRec = _soRecMic.onclick;
+  _soRecMic.onclick = (...a) => { soTuneOrig = null; return _soOrigRec(...a); };
+}
