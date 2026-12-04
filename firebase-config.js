@@ -19,14 +19,16 @@
  *     match /so_sessions/{id} {
  *       allow read: if request.auth != null;
  *       allow create: if request.auth != null && request.resource.data.creator == request.auth.uid;
- *       allow update: if request.auth != null && request.auth.uid in resource.data.members;
+ *       allow update: if request.auth != null && (request.auth.uid in resource.data.members || (request.auth.uid in request.resource.data.members && resource.data.policy != 'locked' && !(resource.data.policy == 'vote' && resource.data.door == 'recording')) || request.resource.data.diff(resource.data).affectedKeys().hasOnly(['joinReq', 'updatedAt']));
  *     }
  *     match /so_profiles/{uid} {
  *       allow read: if request.auth != null;
  *       allow write: if request.auth != null && request.auth.uid == uid;
  *     }
  *     match /so_projects/{id} {
- *       allow read, write: if request.auth != null && request.auth.uid == resource.data.owner;
+ *       allow read: if request.auth != null;
+ *       allow create: if request.auth != null && request.resource.data.owner == request.auth.uid;
+ *       allow update: if request.auth != null && request.auth.uid == resource.data.owner;
  *     }
  *   }
  * }
