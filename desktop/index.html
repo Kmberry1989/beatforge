@@ -326,6 +326,13 @@
   <div class="px-3 py-2 rounded-lg bg-zinc-900 border border-zinc-700 shadow-xl text-sm"></div>
 </div>
 
+<!-- Interface zoom: scales the whole app so it fits a phone screen. Drag it anywhere; tap % to reset. -->
+<div id="zoomPill" class="fixed z-40 bottom-3 right-3 flex items-center gap-1 rounded-full bg-zinc-950/90 border border-zinc-800 shadow-2xl px-1.5 py-1 cursor-move">
+  <button id="zoomOut" class="w-7 h-7 grid place-items-center rounded-full hover:bg-zinc-800 text-base leading-none" title="Zoom out">−</button>
+  <button id="zoomLabel" class="w-11 text-center text-[11px] mono text-zinc-300" title="Tap to reset to 100%">100%</button>
+  <button id="zoomIn" class="w-7 h-7 grid place-items-center rounded-full hover:bg-zinc-800 text-base leading-none" title="Zoom in">+</button>
+</div>
+
 <script>
 /* ================= Sounding Out v8 core ================= */
 const $ = (s, r=document) => r.querySelector(s);
@@ -1067,6 +1074,20 @@ $('#exportAudioBtn').onclick = async () => {
 /* ================= Tabs ================= */
 $$('.tab-btn').forEach(b=> b.onclick = ()=> { $$('.tab-btn').forEach(x=>x.classList.remove('active','bg-zinc-800','text-white')); b.classList.add('active','bg-zinc-800','text-white'); $$('.tab-panel').forEach(p=>p.classList.add('hidden')); $('#tab-'+b.dataset.tab).classList.remove('hidden'); if(b.dataset.tab==='mixer' && audioCtx && !$('#mixer').children.length) renderMixer(); if(b.dataset.tab==='plugins') renderPluginRack(); });
 
+// Interface zoom: scales #app so the workspace fits a phone screen.
+// 50-150% in 10% steps, remembered in localStorage. Tap the % to reset.
+let soZoom = Math.min(1.5, Math.max(0.5, parseFloat(localStorage.getItem('so-zoom') || '1') || 1));
+function soApplyZoom() {
+  document.getElementById('app').style.zoom = soZoom;
+  document.getElementById('zoomLabel').textContent = Math.round(soZoom * 100) + '%';
+  try { localStorage.setItem('so-zoom', String(soZoom)); } catch (e) {}
+}
+document.getElementById('zoomOut').onclick = () => { soZoom = Math.max(0.5, +(soZoom - 0.1).toFixed(2)); soApplyZoom(); };
+document.getElementById('zoomIn').onclick = () => { soZoom = Math.min(1.5, +(soZoom + 0.1).toFixed(2)); soApplyZoom(); };
+document.getElementById('zoomLabel').onclick = () => { soZoom = 1; soApplyZoom(); };
+makeDraggable(document.getElementById('zoomPill'), document.getElementById('zoomPill'));
+soApplyZoom();
+
 /* ================= Toast ================= */
 function toast(msg){ const t=$('#toast'); t.firstElementChild.textContent=msg; t.classList.remove('hidden'); setTimeout(()=>t.classList.add('hidden'), 2000); }
 
@@ -1240,6 +1261,80 @@ async function initWorklets() {
 }
 
 // Plugin management
+// Drag any floating overlay by its header — mouse AND touch.
+// The old plugin-window drag only listened to mousedown/mousemove, which a
+// finger never fires, so overlays were stuck on phones. Pointer Events
+// cover both. Listeners live on window for the duration of one drag only
+// (added on pointerdown, removed on pointerup), so repeated opens don't
+// pile up handlers, and no pointer capture is used — buttons inside the
+// header (close, bypass) keep their clicks. Position is clamped so the
+// window can be tucked aside but never lost off-screen.
+function makeDraggable(el, handle) {
+  if (!el || !handle) return;
+  handle.style.touchAction = 'none';
+  handle.addEventListener('pointerdown', e => {
+    if (e.target.closest('button')) return;
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    const r = el.getBoundingClientRect();
+    const parent = el.offsetParent;
+    const pr = parent ? parent.getBoundingClientRect() : { left: 0, top: 0 };
+    const startX = e.clientX, startY = e.clientY;
+    const startLeft = r.left - pr.left, startTop = r.top - pr.top;
+    // Pin explicit coords (drops the picker's -translate-x-1/2 centering).
+    el.style.transform = 'none';
+    el.style.left = startLeft + 'px';
+    el.style.top = startTop + 'px';
+    const move = ev => {
+      const vw = window.innerWidth, vh = window.innerHeight;
+      const w = el.offsetWidth, h = el.offsetHeight;
+      let x = startLeft + (ev.clientX - startX);
+      let y = startTop + (ev.clientY - startY);
+      x = Math.max(-(w - 48), Math.min(x, vw - 48));
+      y = Math.max(0, Math.min(y, vh - 36));
+      el.style.left = x + 'px';
+      el.style.top = y + 'px';
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+  });
+}
+// Resize any floating overlay by its corner grip — mouse AND touch.
+// Pins explicit width/height from the current box on grab, then clamps to
+// the viewport so an overlay can be made smaller or bigger but never lost.
+function makeResizable(el, handle) {
+  if (!el || !handle) return;
+  handle.style.touchAction = 'none';
+  handle.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.preventDefault();
+    const r = el.getBoundingClientRect();
+    el.style.width = r.width + 'px';
+    el.style.height = r.height + 'px';
+    const startX = e.clientX, startY = e.clientY, startW = r.width, startH = r.height;
+    const move = ev => {
+      const vw = window.innerWidth, vh = window.innerHeight;
+      const w = Math.max(200, Math.min(startW + (ev.clientX - startX), vw - 16));
+      const h = Math.max(140, Math.min(startH + (ev.clientY - startY), vh - 16));
+      el.style.width = w + 'px';
+      el.style.height = h + 'px';
+    };
+    const up = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      window.removeEventListener('pointercancel', up);
+    };
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
+    window.addEventListener('pointercancel', up);
+  });
+}
 function openPluginPicker(trackId, slot) {
   const t = tracks[trackId];
   if (!t) return;
@@ -1247,8 +1342,15 @@ function openPluginPicker(trackId, slot) {
   // simple picker
   const picker = document.createElement('div');
   picker.className = 'fixed z-[60] left-1/2 top-1/4 -translate-x-1/2 p-4 rounded-2xl bg-zinc-950 border border-zinc-800 shadow-2xl w-[320px]';
-  picker.innerHTML = `<div class="font-semibold mb-2">Load Plugin — ${t.name} [${slot+1}]</div><div class="space-y-1.5" id="pickList"></div><button class="mt-3 h-8 px-3 rounded-lg bg-zinc-900 border border-zinc-800 text-sm w-full" onclick="this.parentElement.remove()">Cancel</button>`;
+  picker.innerHTML = `<div class="font-semibold mb-2 cursor-move" data-drag>Load Plugin — ${t.name} [${slot+1}]</div><div class="space-y-1.5" id="pickList"></div><button class="mt-3 h-8 px-3 rounded-lg bg-zinc-900 border border-zinc-800 text-sm w-full" onclick="this.parentElement.remove()">Cancel</button><div data-resize class="absolute bottom-0 right-0 w-[18px] h-[18px] cursor-nwse-resize opacity-60 hover:opacity-100 grid place-items-center" title="Resize"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 12 L12 2 M6 12 L12 6 M10 12 L12 10"/></svg></div>`;
   document.body.appendChild(picker);
+  makeDraggable(picker, picker.querySelector('[data-drag]'));
+  makeResizable(picker, picker.querySelector('[data-resize]'));
+  // Scroll the plugin list instead of growing past the screen.
+  picker.style.display = 'flex'; picker.style.flexDirection = 'column';
+  picker.style.maxHeight = 'calc(100dvh - 24px)';
+  const pickList = picker.querySelector('#pickList');
+  pickList.style.flex = '1 1 auto'; pickList.style.minHeight = '0'; pickList.style.overflowY = 'auto';
   const list = picker.querySelector('#pickList');
   Object.entries(BUILTIN_PLUGINS).forEach(([k,v])=>{
     const b=document.createElement('button'); b.className='w-full text-left p-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-zinc-800'; b.innerHTML=`<div class="font-medium">${v.name}</div><div class="text-xs text-zinc-500">${v.desc}</div>`; b.onclick=()=>{ loadBuiltIn(trackId, slot, k); picker.remove(); }; list.appendChild(b);
@@ -1305,7 +1407,7 @@ function openPluginWindow(trackId, slot){
         <button data-close class="w-6 h-6 grid place-items-center rounded hover:bg-zinc-800">✕</button>
       </div>
     </div>
-    <div class="p-3 space-y-3">
+    <div class="p-3 space-y-3" data-body>
       ${def.params.map(p=>`
         <div>
           <div class="flex justify-between mb-1"><span class="text-[11px] text-zinc-400">${p.name}</span><span class="text-[11px] mono text-zinc-500" data-val="${p.id}">${p.default}</span></div>
@@ -1316,11 +1418,17 @@ function openPluginWindow(trackId, slot){
         <span class="text-[10px] mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/20">base64 ${def.wasmBase64.length}b</span>
       </div>
     </div>
+    <div data-resize class="absolute bottom-0 right-0 w-[18px] h-[18px] cursor-nwse-resize opacity-60 hover:opacity-100 grid place-items-center" title="Resize"><svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 12 L12 2 M6 12 L12 6 M10 12 L12 10"/></svg></div>
   `;
   $('#pluginWindows').appendChild(win);
-  // drag
-  const header = win.querySelector('[data-drag]'); let ox=0,oy=0,drag=false;
-  header.onmousedown = e=>{drag=true; ox=e.clientX-win.offsetLeft; oy=e.clientY-win.offsetTop;}; window.addEventListener('mousemove', e=>{ if(!drag)return; win.style.left=e.clientX-ox+'px'; win.style.top=e.clientY-oy+'px'; }); window.addEventListener('mouseup', ()=>drag=false);
+  // drag (mouse + touch)
+  makeDraggable(win, win.querySelector('[data-drag]'));
+  makeResizable(win, win.querySelector('[data-resize]'));
+  // Scroll the params instead of growing past the screen.
+  win.style.display = 'flex'; win.style.flexDirection = 'column';
+  win.style.maxHeight = 'calc(100dvh - 24px)';
+  const winBody = win.querySelector('[data-body]');
+  winBody.style.flex = '1 1 auto'; winBody.style.minHeight = '0'; winBody.style.overflowY = 'auto';
   win.querySelector('[data-close]').onclick = ()=> win.style.display='none';
   const bypassBtn = win.querySelector('[data-bypass]'); let bypass=false;
   bypassBtn.onclick = ()=>{ bypass=!bypass; node.disconnect(); if(bypass){ const prev = slot===0? t.pre : t.pluginNodes[slot-1]||t.pre; const next = t.pluginNodes.find((n,i)=>i>slot&&n) || t.eqLow; try{prev.connect(next);}catch{} bypassBtn.classList.add('text-amber-400'); } else { rebuildTrackChain(trackId); bypassBtn.classList.remove('text-amber-400'); } };
