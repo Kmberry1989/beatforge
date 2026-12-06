@@ -47,6 +47,13 @@
   .pad.active { box-shadow: 0 0 0 1px currentColor inset, 0 0 12px currentColor, 0 0 24px color-mix(in srgb, currentColor 30%, transparent); }
   .pad.playing::after { content: ''; position: absolute; inset: 4px; border-radius: 4px; border: 2px solid #fff; mix-blend-mode: overlay; opacity: .9; pointer-events: none; }
   .pad.step-on { outline: 2px solid rgba(255,255,255,.25); outline-offset: -2px; }
+  /* Off-beat layer (Jam polyrhythm prototype) */
+  .ob-pads { display: flex; gap: 6px; flex-wrap: wrap; }
+  .ob-pad { width: 34px; height: 34px; border-radius: 8px; background: var(--pad); border: 1px solid var(--border); position: relative; cursor: pointer; transition: transform .05s, box-shadow .15s; }
+  .ob-pad:active { transform: scale(.93); }
+  .ob-pad.active { background: #8b5cf6; border-color: #a78bfa; box-shadow: 0 0 12px rgba(139,92,246,.6); }
+  .ob-pad.playing::after { content: ''; position: absolute; inset: 4px; border-radius: 4px; border: 2px solid #fff; opacity: .9; pointer-events: none; }
+  .ob-pad.step-on { outline: 2px solid rgba(255,255,255,.35); outline-offset: -2px; }
   .step-dot { flex: 1; height: 4px; border-radius: 2px; background: var(--pad); transition: .12s; position: relative; }
   .step-dot.on { background: #fff; box-shadow: 0 0 10px rgba(255,255,255,.7); }
   .step-dot.on::after { content: ''; position: absolute; inset: -3px; border-radius: 5px; border: 1px solid rgba(255,255,255,.3); }
@@ -183,6 +190,7 @@
         </div>
         <div id="stepsIndicator" class="flex gap-[6px] pl-[84px] pr-[12px] mb-2"></div>
         <div id="sequencer" class="space-y-0 relative"></div>
+        <div id="offbeatPanel" class="mt-4"></div>
         <div class="mt-6 p-3 rounded-xl bg-amber-950/20 border border-amber-900/30 text-amber-200/80 text-xs">
           Tip: Click and drag on steps to quickly paint patterns. Select bottom dots to change sound variations. Drop .wav files onto rows to load custom samples.
         </div>
@@ -341,6 +349,12 @@ const $$ = (s, r=document) => [...r.querySelectorAll(s)];
 let audioCtx, masterGain, masterCompressor, isPlaying = false, bpm = 140, swing = 8;
 let playMode = 'pattern'; // pattern or song
 let timeSig = 4;
+/* Off-beat layer (Jam polyrhythm prototype): one extra row that loops on its
+   own step count against the main 4/4 grid, sharing the same 16th-note clock.
+   sig -> steps in 16ths: 3/4 = 12, 5/4 = 20, 6/8 = 12, 7/8 = 14. */
+const OFFBEAT_SIGS = { '3/4': 12, '5/4': 20, '6/8': 12, '7/8': 14 };
+let offbeat = { enabled: false, sig: '3/4', steps: 12, track: 12, pattern: Array(32).fill(0) };
+let offbeatStep = 0;
 let patternLengthBars = 1; // max 8
 let patternPage = 0; // 0, 16, 32, etc...
 let currentStep = 0, globalStep = 0, nextNoteTime = 0, schedulerTimer = null;
@@ -662,6 +676,55 @@ function renderSequencer() {
   $('#pageIndicator').innerText = patternPage + 1;
 }
 
+/* ================= Off-beat layer (Jam polyrhythm prototype) ================= */
+function renderOffbeat() {
+  const el = $('#offbeatPanel'); if (!el) return;
+  const sigOpts = ['off','3/4','5/4','6/8','7/8'].map(s => {
+    const label = s === 'off' ? 'Off' : s + ' · ' + OFFBEAT_SIGS[s] + ' steps';
+    const sel = (offbeat.enabled && offbeat.sig === s) || (!offbeat.enabled && s === 'off');
+    return '<option value="' + s + '"' + (sel ? ' selected' : '') + '>' + label + '</option>';
+  }).join('');
+  const sndOpts = trackDefs.map((t, i) => '<option value="' + i + '"' + (offbeat.track === i ? ' selected' : '') + '>' + t.name + '</option>').join('');
+  let pads = '';
+  for (let s = 0; s < offbeat.steps; s++) {
+    pads += '<div class="ob-pad' + (offbeat.pattern[s] > 0.01 ? ' active' : '') + '" data-s="' + s + '"></div>';
+  }
+  el.innerHTML =
+    '<div class="p-3 rounded-xl bg-zinc-900/60 border border-zinc-800">' +
+      '<div class="flex flex-wrap items-center gap-2 mb-2">' +
+        '<span class="text-sm font-semibold text-zinc-300">Off-beat layer</span>' +
+        '<span class="text-[10px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 border border-violet-500/30">Jam · polyrhythm</span>' +
+        '<label class="flex items-center gap-1 text-xs text-zinc-400">Grid <select id="offbeatSig" class="h-7 px-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-200">' + sigOpts + '</select></label>' +
+        '<label class="flex items-center gap-1 text-xs text-zinc-400">Sound <select id="offbeatSound" class="h-7 px-2 rounded-lg bg-zinc-950 border border-zinc-800 text-xs text-zinc-200">' + sndOpts + '</select></label>' +
+        '<span class="text-[11px] text-zinc-500">Loops on its own count against the main 4/4 grid — same tempo, same clock. Synced in Jam.</span>' +
+      '</div>' +
+      (offbeat.enabled
+        ? '<div id="offbeatPads" class="ob-pads">' + pads + '</div>'
+        : '<div class="text-xs text-zinc-500">Pick a grid to stretch this layer beyond 4/4. Your friend programs it; it plays against the main grid.</div>') +
+    '</div>';
+  const sig = $('#offbeatSig');
+  if (sig) sig.onchange = e => {
+    const v = e.target.value;
+    if (v === 'off') { offbeat.enabled = false; }
+    else { offbeat.enabled = true; offbeat.sig = v; offbeat.steps = OFFBEAT_SIGS[v]; }
+    offbeatStep = 0; renderOffbeat();
+  };
+  const snd = $('#offbeatSound');
+  if (snd) snd.onchange = e => { offbeat.track = +e.target.value; renderOffbeat(); };
+  const padsEl = $('#offbeatPads');
+  if (padsEl) padsEl.onclick = e => {
+    const p = e.target.closest('.ob-pad'); if (!p) return;
+    const s = +p.dataset.s;
+    offbeat.pattern[s] = offbeat.pattern[s] > 0.01 ? 0 : 0.8;
+    p.classList.toggle('active', offbeat.pattern[s] > 0.01);
+  };
+}
+function flashOffbeatPad(s) {
+  const el = document.querySelector('#offbeatPads .ob-pad[data-s="' + s + '"]');
+  if (el) { el.classList.add('playing'); setTimeout(() => el.classList.remove('playing'), 100); }
+}
+renderOffbeat();
+
 let dragTrack=-1, dragStep=-1, startY=0, startVel=0;
 $('#compactToggle').onclick = () => seqEl.parentElement.classList.toggle('compact-mode');
 
@@ -747,6 +810,7 @@ function updatePlayhead() {
   const activeStep = playMode === 'song' ? globalStep : currentStep;
   document.querySelectorAll('.step-dot').forEach(d=>d.classList.toggle('on',+d.dataset.i===activeStep));
   seqEl.querySelectorAll('.pad').forEach(p=>p.classList.toggle('step-on',+p.dataset.s===activeStep));
+  document.querySelectorAll('#offbeatPads .ob-pad').forEach(p=>p.classList.toggle('step-on', offbeat.enabled && isPlaying && +p.dataset.s===offbeatStep));
   const ph = $('#pianoPlayhead');
   if (ph) {
      const rel = activeStep - (patternPage*16);
@@ -904,11 +968,11 @@ function renderMixer() {
 
 /* ================= Transport ================= */
 $('#playBtn').onclick = async () => { await initAudio(); if(audioCtx.state==='suspended') await audioCtx.resume(); isPlaying = !isPlaying; $('#playBtn').innerHTML = isPlaying?'<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/></svg><span class="hidden sm:inline">Pause</span>':'<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg><span class="hidden sm:inline">Play</span>'; if(isPlaying) startScheduler(); else stopScheduler(); };
-$('#stopBtn').onclick = ()=>{ isPlaying=false; stopScheduler(); currentStep=0; updatePlayhead(); $('#playBtn').innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg><span class="hidden sm:inline">Play</span>'; };
+$('#stopBtn').onclick = ()=>{ isPlaying=false; stopScheduler(); currentStep=0; offbeatStep=0; updatePlayhead(); $('#playBtn').innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg><span class="hidden sm:inline">Play</span>'; };
 $('#bpm').oninput = e=> bpm = +e.target.value;
 $('#swing').oninput = e=> swing = +e.target.value;
 
-function startScheduler(){ nextNoteTime = audioCtx.currentTime + 0.05; schedulerTimer = setInterval(scheduler, 25); }
+function startScheduler(){ offbeatStep = 0; nextNoteTime = audioCtx.currentTime + 0.05; schedulerTimer = setInterval(scheduler, 25); }
 function stopScheduler(){ clearInterval(schedulerTimer); }
 function scheduler(){
   const secondsPer16th = 60 / bpm / 4;
@@ -921,6 +985,14 @@ function scheduler(){
        globalStep++;
     } else {
        scheduleStep(currentStep, nextNoteTime, 'pattern');
+       // Off-beat layer: same 16th-note clock, its own loop length (polyrhythm).
+       if (offbeat.enabled && audioCtx) {
+         if (offbeat.pattern[offbeatStep] > 0.01) {
+           playSound(offbeat.track, nextNoteTime, sounds[offbeat.track], offbeat.pattern[offbeatStep]);
+           flashOffbeatPad(offbeatStep);
+         }
+         offbeatStep = (offbeatStep + 1) % offbeat.steps;
+       }
        const isSwing = currentStep % 2 === 1;
        const swingOffset = isSwing ? (swing/100 * secondsPer16th * 0.6) : 0;
        nextNoteTime += secondsPer16th + swingOffset;

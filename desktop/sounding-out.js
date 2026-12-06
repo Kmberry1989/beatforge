@@ -968,7 +968,10 @@ function soJamMusicState() {
   return {
     bpm, timeSig, key: soKeyRoot,
     scale: $('#scale') ? $('#scale').value : 'Chromatic',
-    pattern, pianoPattern, updatedAt: Date.now(),
+    pattern, pianoPattern,
+    // Off-beat layer (Jam polyrhythm): shared so the friend's stretched grid plays on both sides.
+    offbeat: { enabled: offbeat.enabled, sig: offbeat.sig, steps: offbeat.steps, track: offbeat.track, pattern: offbeat.pattern.slice() },
+    updatedAt: Date.now(),
   };
 }
 function soJamEnter(id) {
@@ -990,12 +993,24 @@ function soJamApplyMusic(m) {
     if (typeof m.scale === 'string') { const sc = $('#scale'); if (sc && SO_SCALES[m.scale]) sc.value = m.scale; }
     if (Array.isArray(m.pattern)) pattern = soJamUnflattenPattern(m);
     if (Array.isArray(m.pianoPattern)) pianoPattern = m.pianoPattern;
+    if (m.offbeat && typeof m.offbeat === 'object') {
+      offbeat.enabled = !!m.offbeat.enabled;
+      if (typeof m.offbeat.sig === 'string' && OFFBEAT_SIGS[m.offbeat.sig]) { offbeat.sig = m.offbeat.sig; offbeat.steps = OFFBEAT_SIGS[m.offbeat.sig]; }
+      else if (typeof m.offbeat.steps === 'number') offbeat.steps = Math.max(1, Math.min(32, Math.round(m.offbeat.steps)));
+      if (typeof m.offbeat.track === 'number') offbeat.track = Math.max(0, Math.min(14, Math.round(m.offbeat.track)));
+      if (Array.isArray(m.offbeat.pattern)) {
+        offbeat.pattern = m.offbeat.pattern.slice(0, 32);
+        while (offbeat.pattern.length < 32) offbeat.pattern.push(0);
+      }
+      offbeatStep = 0;
+      if (typeof renderOffbeat === 'function') renderOffbeat();
+    }
     renderSequencer(); drawPianoNotes(); renderPiano(); renderChordBar();
   } finally { SOJ.applyingRemote = false; }
   SOJ.musicHash = soJamMusicHash();
 }
 function soJamMusicHash() {
-  try { return JSON.stringify({ bpm, timeSig, key: soKeyRoot, scale: $('#scale') ? $('#scale').value : 'Chromatic', pattern, pianoPattern }); } catch (e) { return ''; }
+  try { return JSON.stringify({ bpm, timeSig, key: soKeyRoot, scale: $('#scale') ? $('#scale').value : 'Chromatic', pattern, pianoPattern, offbeat }); } catch (e) { return ''; }
 }
 function soJamPublishMusic() {
   const s = soJamCur(); if (!s || SOJ.mode !== 'live' || SOJ.applyingRemote) return;
