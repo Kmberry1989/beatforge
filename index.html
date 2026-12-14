@@ -11,7 +11,10 @@
 <script>
 const mobile = /Mobi|Android/i.test(navigator.userAgent) || innerWidth < 768;
 document.getElementById('m').textContent = 'Redirecting to ' + (mobile ? 'mobile' : 'desktop');
-location.replace(mobile ? 'mobile/' : 'desktop/');
+const target = new URL(mobile ? 'mobile/' : 'desktop/', location.href);
+target.search = location.search;
+target.hash = location.hash;
+location.replace(target.href);
 </script>
 </body>
 </html>

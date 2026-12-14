@@ -233,7 +233,9 @@ document.getElementById('copyBtn').onclick=async()=>{await navigator.clipboard.w
 function makeURL(){
   const data={v:7,t:tempo,m:'mobile',tr:TRACKS.map((tr,i)=>({n:tr.id,s:sounds[i],p:pattern[i].map(b=>b?'1':'0').join('')}))};
   const comp=LZString.compressToEncodedURIComponent(JSON.stringify(data));
-  return `https://beatforge.app/#v7=${comp}`;
+  const target = new URL('../desktop/', location.href);
+  target.hash = `v7=${comp}`;
+  return target.href;
 }
 function showModal(url){modal.hidden=false;shareUrl.value=url;const qr=document.getElementById('qrcode');qr.innerHTML='';new QRCode(qr,{text:url,width:200,height:200,colorDark:'#000',colorLight:'#fff',correctLevel:QRCode.CorrectLevel.M})}
 
