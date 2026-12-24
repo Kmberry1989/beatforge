@@ -973,6 +973,7 @@ function soJamMusicState() {
     offbeat: { enabled: offbeat.enabled, sig: offbeat.sig, steps: offbeat.steps, track: offbeat.track, pattern: offbeat.pattern.slice() },
     // Song sections: shared so the calm/build/chorus form plays on both sides.
     sections: { enabled: sections.enabled, active: sections.active, bars: sections.bars.slice() },
+    littleHands: soLittleHands,
     updatedAt: Date.now(),
   };
 }
@@ -1014,12 +1015,13 @@ function soJamApplyMusic(m) {
       sectionStepsLeft = sections.bars[sections.active] * 16;
       if (typeof renderSections === 'function') renderSections();
     }
+    if (typeof m.littleHands === 'boolean' && m.littleHands !== soLittleHands) soSetLittleHands(m.littleHands);
     renderSequencer(); drawPianoNotes(); renderPiano(); renderChordBar();
   } finally { SOJ.applyingRemote = false; }
   SOJ.musicHash = soJamMusicHash();
 }
 function soJamMusicHash() {
-  try { return JSON.stringify({ bpm, timeSig, key: soKeyRoot, scale: $('#scale') ? $('#scale').value : 'Chromatic', pattern, pianoPattern, offbeat, sections: { enabled: sections.enabled, active: sections.active, bars: sections.bars } }); } catch (e) { return ''; }
+  try { return JSON.stringify({ bpm, timeSig, key: soKeyRoot, scale: $('#scale') ? $('#scale').value : 'Chromatic', pattern, pianoPattern, offbeat, sections: { enabled: sections.enabled, active: sections.active, bars: sections.bars }, littleHands: soLittleHands }); } catch (e) { return ''; }
 }
 function soJamPublishMusic() {
   const s = soJamCur(); if (!s || SOJ.mode !== 'live' || SOJ.applyingRemote) return;
@@ -1180,9 +1182,159 @@ function soLoadSharedHash() {
   } catch (e) { console.warn('bad share link', e); }
 }
 
+
+/* ================= 5. Little Hands — family jam mode (Vibe Zoo prototype) =================
+   ON by default: every key on the strip plays a note in the current
+   key/scale (black-key positions snap to the nearest in-key note instead
+   of triggering anything else), and effect controls (FX buttons, plugin
+   slots/pickers) are locked so casual taps can't open them. A deliberate
+   two-second hold on the mode button unlocks effects and true chromatic
+   keys; the same hold re-locks. Mode state syncs in Jam like sections. */
+let soLittleHands = true;
+let soLhLastNote = null;
+function soLhIntervals() {
+  const sc = soScaleIntervals();
+  // Chromatic has wrong notes by definition — little hands falls back to
+  // pentatonic major in the current key so no tap can clash.
+  return sc.length === 12 ? SO_SCALES['Pentatonic Major'] : sc;
+}
+function soLhNote(rawIdx) {
+  if (!soLittleHands) return rawIdx;
+  const ivs = soLhIntervals();
+  let best = rawIdx, bd = 1e9;
+  for (let o = -1; o <= 2; o++) for (const iv of ivs) {
+    const cand = soKeyRoot + iv + o * 12, d = Math.abs(cand - rawIdx);
+    if (cand >= 0 && cand < NOTES && d < bd) { bd = d; best = cand; }
+  }
+  return soClamp(best, 0, NOTES - 1);
+}
+async function soLhPlay(rawIdx) {
+  const note = soLhNote(rawIdx);
+  soLhLastNote = note;
+  await initAudio();
+  if (audioCtx) playSynthNote(currentPianoTrack, note, audioCtx.currentTime, 0.9, 2);
+  const el = document.querySelector('#soLhKeys [data-note="' + note + '"]');
+  if (el) { el.classList.add('so-lh-hit'); setTimeout(() => el.classList.remove('so-lh-hit'), 180); }
+  return note;
+}
+function soSetLittleHands(on) {
+  soLittleHands = !!on;
+  document.body.classList.toggle('so-lh-locked', soLittleHands);
+  const btn = $('#soLhBtn');
+  if (btn) {
+    btn.setAttribute('aria-pressed', String(soLittleHands));
+    btn.title = soLittleHands ? 'Little Hands on — hold to unlock effects' : 'Effects unlocked — hold to re-lock';
+    btn.querySelector('.so-lh-lock').innerHTML = soLittleHands
+      ? '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>'
+      : '<rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.7-1.5"/>';
+  }
+  soRenderLhKeys();
+}
+function soRenderLhKeys() {
+  const wrap = $('#soLhKeys'); if (!wrap) return;
+  wrap.innerHTML = '';
+  const whites = [], blacks = [];
+  for (let n = 0; n < NOTES; n++) ([1, 3, 6, 8, 10].includes(n % 12) ? blacks : whites).push(n);
+  const wPct = 100 / whites.length;
+  whites.forEach((n, i) => {
+    const k = document.createElement('button');
+    k.className = 'so-lh-key so-lh-white';
+    k.dataset.note = n;
+    k.style.left = (i * wPct) + '%'; k.style.width = wPct + '%';
+    k.setAttribute('aria-label', SO_NOTES12[n % 12] + (4 + Math.floor(n / 12)));
+    k.innerHTML = '<span>' + SO_NOTES12[n % 12] + '</span>';
+    k.addEventListener('pointerdown', e => { e.preventDefault(); soLhPlay(n); });
+    wrap.appendChild(k);
+  });
+  blacks.forEach(n => {
+    const wi = whites.filter(w => w < n).length;
+    const k = document.createElement('button');
+    k.className = 'so-lh-key so-lh-black' + (soLittleHands ? ' so-lh-musical' : '');
+    k.dataset.note = n;
+    k.style.left = 'calc(' + (wi * wPct) + '% - ' + (wPct * 0.32) + '%)';
+    k.style.width = (wPct * 0.64) + '%';
+    k.setAttribute('aria-label', SO_NOTES12[n % 12] + (4 + Math.floor(n / 12)));
+    k.addEventListener('pointerdown', e => { e.preventDefault(); soLhPlay(n); });
+    wrap.appendChild(k);
+  });
+}
+function soBuildLittleHands() {
+  const anchor = $('#stepsIndicator'); if (!anchor || $('#soLittleHands')) return;
+  const style = document.createElement('style');
+  style.textContent =
+    '#soLhKeys{position:relative;height:104px;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}' +
+    '.so-lh-key{position:absolute;top:0;padding:0;cursor:pointer;-webkit-tap-highlight-color:transparent}' +
+    '.so-lh-white{height:100%;background:linear-gradient(to bottom,#fafafa,#d4d4d8);border:1px solid #a1a1aa;border-radius:0 0 6px 6px;color:#52525b;display:flex;align-items:flex-end;justify-content:center}' +
+    '.so-lh-white span{font-size:9px;font-family:monospace;padding-bottom:4px;pointer-events:none}' +
+    '.so-lh-black{height:62%;background:linear-gradient(to bottom,#27272a,#09090b);border:1px solid #000;border-radius:0 0 5px 5px;z-index:2}' +
+    '.so-lh-black.so-lh-musical{background:linear-gradient(to bottom,#134e4a,#042f2e);border-color:#115e59}' +
+    '.so-lh-key.so-lh-hit{filter:brightness(1.35)}' +
+    '#soLhBtn{position:relative;--lh-p:0}' +
+    '#soLhBtn::before{content:"";position:absolute;inset:-3px;border-radius:10px;padding:2px;background:conic-gradient(#2dd4bf calc(var(--lh-p)*1turn),transparent 0);-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none}' +
+    'body.so-lh-locked .inline-plugin-btn,body.so-lh-locked .plugin-slot,body.so-lh-locked #builtinList button,body.so-lh-locked #loadWasmBtn,body.so-lh-locked #openRack{opacity:.3;pointer-events:none}';
+  document.head.appendChild(style);
+  const panel = document.createElement('div');
+  panel.id = 'soLittleHands';
+  panel.className = 'mb-3 p-3 rounded-2xl bg-zinc-950/70 border border-zinc-900';
+  panel.innerHTML =
+    '<div class="flex items-center gap-2 mb-2">' +
+      '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#2dd4bf" stroke-width="2" stroke-linecap="round"><path d="M18 11V6.5a1.5 1.5 0 0 0-3 0V11m0-5.5v-2a1.5 1.5 0 0 0-3 0V11m0-7.5a1.5 1.5 0 0 0-3 0V12m6-1a1.5 1.5 0 0 1 3 0v3c0 3.5-2.5 6-6 6s-5-1.8-6.6-4.6L4 12.6c-.4-.8.1-1.6.9-1.8.6-.1 1.2.2 1.5.7L8 14V6"/></svg>' +
+      '<h3 class="font-semibold text-sm">Little Hands</h3>' +
+      '<span id="soLhKeyName" class="text-[11px] mono text-teal-300"></span>' +
+      '<div class="flex-1"></div>' +
+      '<button id="soLhBtn" class="h-8 w-8 grid place-items-center rounded-lg bg-zinc-900 border border-zinc-800" aria-label="Hold to unlock effects">' +
+        '<svg class="so-lh-lock" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></svg>' +
+      '</button>' +
+    '</div>' +
+    '<div id="soLhKeys"></div>';
+  anchor.parentNode.insertBefore(panel, anchor);
+  const updKeyName = () => {
+    const el = $('#soLhKeyName'); if (!el) return;
+    const sc = $('#scale') ? $('#scale').value : 'Chromatic';
+    el.textContent = SO_NOTES12[soKeyRoot] + ' ' + (sc === 'Chromatic' ? 'Pentatonic' : sc);
+  };
+  updKeyName();
+  const scaleSel = $('#scale'); if (scaleSel) scaleSel.addEventListener('change', () => { updKeyName(); soRenderLhKeys(); });
+  const keySel = $('#soKey'); if (keySel) keySel.addEventListener('change', () => { updKeyName(); soRenderLhKeys(); });
+
+  // Two-second hold to unlock / re-lock, ring fills while holding.
+  const btn = $('#soLhBtn');
+  let holdStart = 0, holdRaf = 0;
+  const stopHold = () => { cancelAnimationFrame(holdRaf); holdStart = 0; btn.style.setProperty('--lh-p', 0); };
+  const tick = () => {
+    if (!holdStart) return;
+    const p = (performance.now() - holdStart) / 2000;
+    btn.style.setProperty('--lh-p', Math.min(p, 1));
+    if (p >= 1) { stopHold(); soSetLittleHands(!soLittleHands); toast(soLittleHands ? 'Little Hands on' : 'Effects unlocked'); return; }
+    holdRaf = requestAnimationFrame(tick);
+  };
+  btn.addEventListener('pointerdown', e => { e.preventDefault(); try { btn.setPointerCapture(e.pointerId); } catch (err) {} holdStart = performance.now(); holdRaf = requestAnimationFrame(tick); });
+  ['pointerup', 'pointercancel'].forEach(ev => btn.addEventListener(ev, stopHold));
+  btn.addEventListener('keydown', e => { if ((e.key === 'Enter' || e.key === ' ') && !e.repeat && !holdStart) { e.preventDefault(); holdStart = performance.now(); holdRaf = requestAnimationFrame(tick); } });
+  btn.addEventListener('keyup', stopHold);
+  btn.addEventListener('click', e => e.preventDefault());
+
+  // Belt and braces: locked effect controls swallow clicks even if a
+  // re-render drops the CSS lock for a frame.
+  document.addEventListener('click', e => {
+    if (!soLittleHands) return;
+    if (e.target.closest('.inline-plugin-btn, .plugin-slot, #builtinList button, #loadWasmBtn, #openRack')) {
+      e.preventDefault(); e.stopPropagation();
+    }
+  }, true);
+
+  soSetLittleHands(true);
+}
+SO.littleHands = () => soLittleHands;
+SO.lhNote = soLhNote;
+SO.lhPlay = soLhPlay;
+SO.lhLastNote = () => soLhLastNote;
+SO.setLittleHands = soSetLittleHands;
+
 /* ================= Init ================= */
 soBuildSamplePanel();
 soBuildPianoControls();
+soBuildLittleHands();
 soBuildTapTempo();
 soBuildScope();
 renderSampleList();
