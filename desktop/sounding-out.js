@@ -971,6 +971,8 @@ function soJamMusicState() {
     pattern, pianoPattern,
     // Off-beat layer (Jam polyrhythm): shared so the friend's stretched grid plays on both sides.
     offbeat: { enabled: offbeat.enabled, sig: offbeat.sig, steps: offbeat.steps, track: offbeat.track, pattern: offbeat.pattern.slice() },
+    // Song sections: shared so the calm/build/chorus form plays on both sides.
+    sections: { enabled: sections.enabled, active: sections.active, bars: sections.bars.slice() },
     updatedAt: Date.now(),
   };
 }
@@ -1005,12 +1007,19 @@ function soJamApplyMusic(m) {
       offbeatStep = 0;
       if (typeof renderOffbeat === 'function') renderOffbeat();
     }
+    if (m.sections && typeof m.sections === 'object') {
+      sections.enabled = !!m.sections.enabled;
+      if (typeof m.sections.active === 'number') sections.active = Math.max(0, Math.min(2, Math.round(m.sections.active)));
+      if (Array.isArray(m.sections.bars)) sections.bars = [0,1,2].map(i => [1,2,4,8].includes(m.sections.bars[i]) ? m.sections.bars[i] : 2);
+      sectionStepsLeft = sections.bars[sections.active] * 16;
+      if (typeof renderSections === 'function') renderSections();
+    }
     renderSequencer(); drawPianoNotes(); renderPiano(); renderChordBar();
   } finally { SOJ.applyingRemote = false; }
   SOJ.musicHash = soJamMusicHash();
 }
 function soJamMusicHash() {
-  try { return JSON.stringify({ bpm, timeSig, key: soKeyRoot, scale: $('#scale') ? $('#scale').value : 'Chromatic', pattern, pianoPattern, offbeat }); } catch (e) { return ''; }
+  try { return JSON.stringify({ bpm, timeSig, key: soKeyRoot, scale: $('#scale') ? $('#scale').value : 'Chromatic', pattern, pianoPattern, offbeat, sections: { enabled: sections.enabled, active: sections.active, bars: sections.bars } }); } catch (e) { return ''; }
 }
 function soJamPublishMusic() {
   const s = soJamCur(); if (!s || SOJ.mode !== 'live' || SOJ.applyingRemote) return;

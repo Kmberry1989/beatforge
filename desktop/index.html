@@ -59,6 +59,14 @@
   .step-dot.on::after { content: ''; position: absolute; inset: -3px; border-radius: 5px; border: 1px solid rgba(255,255,255,.3); }
   .piano-cell-oos { background: rgba(255,255,255,.028); }
   .so-range { width: 84px; }
+  /* Song sections (calm / build / chorus strip) */
+  .track-row.asleep { opacity: .32; }
+  .track-row { transition: opacity .25s; }
+  #sectionStrip { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  .sec-block { position: relative; overflow: hidden; cursor: pointer; transition: border-color .2s, background .2s; }
+  .sec-block .sec-fill { position: absolute; left: 0; top: 0; bottom: 0; width: 0%; opacity: .22; pointer-events: none; }
+  .sec-block.sec-on { border-color: currentColor; box-shadow: 0 0 14px -2px currentColor; }
+  @media (max-width: 640px) { .sec-layers { display: none; } .sec-block { padding: 6px 8px; } }
   .so-chip { scrollbar-width: thin; }
 </style>
 </head>
@@ -188,6 +196,7 @@
             <button id="compactToggle" class="h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs text-zinc-300 ml-2 border-l-cyan-600">Compact</button>
           </div>
         </div>
+        <div id="sectionStrip" class="mb-3"></div>
         <div id="stepsIndicator" class="flex gap-[6px] pl-[84px] pr-[12px] mb-2"></div>
         <div id="sequencer" class="space-y-0 relative"></div>
         <div id="offbeatPanel" class="mt-4"></div>
@@ -355,6 +364,20 @@ let timeSig = 4;
 const OFFBEAT_SIGS = { '3/4': 12, '5/4': 20, '6/8': 12, '7/8': 14 };
 let offbeat = { enabled: false, sig: '3/4', steps: 12, track: 12, pattern: Array(32).fill(0) };
 let offbeatStep = 0;
+/* Song sections (prototype): a calm / build / chorus strip above the
+   sequencer. The active section decides which layers are awake; asleep
+   layers stay programmed but silent and dimmed. Off by default — pattern
+   playback is unchanged until Sections is turned on. Sections loop
+   automatically, each for its own bar count; tap one to jump. */
+const SECTIONS = [
+  { id:'calm',   name:'Calm',   color:'#38bdf8', drums:[0,2,10,11],              synths:['synth_pad','synth_pluck'] },
+  { id:'build',  name:'Build',  color:'#a78bfa', drums:[0,1,2,3,5,7,8,10,11,12,13], synths:['synth_pad','synth_pluck','synth','synth_bass'] },
+  { id:'chorus', name:'Chorus', color:'#f472b6', drums:null,                     synths:null }, // null = every layer awake
+];
+let sections = { enabled:false, active:0, bars:[2,2,2] };
+let sectionStepsLeft = 0;
+function sectionDrumAwake(i){ if(!sections.enabled) return true; const d = SECTIONS[sections.active].drums; return !d || d.includes(i); }
+function sectionSynthAwake(id){ if(!sections.enabled) return true; const d = SECTIONS[sections.active].synths; return !d || d.includes(id); }
 let patternLengthBars = 1; // max 8
 let patternPage = 0; // 0, 16, 32, etc...
 let currentStep = 0, globalStep = 0, nextNoteTime = 0, schedulerTimer = null;
@@ -673,6 +696,7 @@ function renderSequencer() {
   });
   for(let i=0;i<16;i++){const d=document.createElement('div');d.className='step-dot';d.dataset.i=i+offset;stepsEl.appendChild(d)}
   setupSequencerEvents();
+  applySectionDim();
   $('#pageIndicator').innerText = patternPage + 1;
 }
 
@@ -708,6 +732,7 @@ function renderOffbeat() {
     if (v === 'off') { offbeat.enabled = false; }
     else { offbeat.enabled = true; offbeat.sig = v; offbeat.steps = OFFBEAT_SIGS[v]; }
     offbeatStep = 0; renderOffbeat();
+
   };
   const snd = $('#offbeatSound');
   if (snd) snd.onchange = e => { offbeat.track = +e.target.value; renderOffbeat(); };
@@ -724,6 +749,65 @@ function flashOffbeatPad(s) {
   if (el) { el.classList.add('playing'); setTimeout(() => el.classList.remove('playing'), 100); }
 }
 renderOffbeat();
+
+/* ================= Song sections strip ================= */
+function sectionLayerNames(sec){
+  if (!sec.drums) return 'every layer';
+  const names = sec.drums.map(i => trackDefs[i].name);
+  const synthNames = { synth:'SYNTH 1', synth_bass:'S-BASS', synth_pad:'S-PAD', synth_pluck:'S-PLUCK', synth_lead:'S-LEAD' };
+  return names.concat(sec.synths.map(id => synthNames[id])).join(' · ');
+}
+function renderSections() {
+  const el = $('#sectionStrip'); if (!el) return;
+  const blocks = SECTIONS.map((sec, i) => {
+    const opts = [1,2,4,8].map(b => '<option value="' + b + '"' + (sections.bars[i] === b ? ' selected' : '') + '>' + b + (b === 1 ? ' bar' : ' bars') + '</option>').join('');
+    return '<div class="sec-block rounded-xl border border-zinc-800 bg-zinc-900/60 px-3 py-2" data-sec="' + i + '" style="flex:' + sections.bars[i] + ' 1 0; color:' + sec.color + '">' +
+      '<div class="sec-fill" style="background:' + sec.color + '"></div>' +
+      '<div class="relative flex items-center justify-between gap-2">' +
+        '<span class="text-sm font-semibold" style="color:' + sec.color + '">' + sec.name + '</span>' +
+        '<select class="sec-bars h-6 px-1 rounded bg-zinc-950 border border-zinc-800 text-[11px] text-zinc-300" data-sec="' + i + '">' + opts + '</select>' +
+      '</div>' +
+      '<div class="sec-layers relative text-[10px] leading-tight text-zinc-500 mt-0.5">' + sectionLayerNames(sec) + '</div>' +
+    '</div>';
+  }).join('');
+  el.innerHTML =
+    '<div class="flex items-stretch gap-2">' +
+      '<button id="sectionsToggle" class="shrink-0 px-2.5 rounded-xl border text-xs font-semibold ' +
+        (sections.enabled ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40' : 'bg-zinc-900 border-zinc-800 text-zinc-400') + '">Sections<br>' + (sections.enabled ? 'On' : 'Off') + '</button>' +
+      '<div class="flex flex-1 gap-2 min-w-0' + (sections.enabled ? '' : ' opacity-40') + '">' + blocks + '</div>' +
+    '</div>';
+  $('#sectionsToggle').onclick = () => {
+    sections.enabled = !sections.enabled;
+    sectionStepsLeft = sections.bars[sections.active] * 16;
+    renderSections(); updateSectionUI();
+  };
+  el.querySelectorAll('.sec-block').forEach(b => b.onclick = e => {
+    if (e.target.closest('.sec-bars')) return;
+    sections.active = +b.dataset.sec;
+    sections.enabled = true;
+    sectionStepsLeft = sections.bars[sections.active] * 16;
+    renderSections(); updateSectionUI();
+  });
+  el.querySelectorAll('.sec-bars').forEach(sel => sel.onchange = e => {
+    const i = +e.target.dataset.sec;
+    sections.bars[i] = +e.target.value;
+    if (i === sections.active) sectionStepsLeft = sections.bars[i] * 16;
+    renderSections(); updateSectionUI();
+  });
+  updateSectionUI();
+}
+function applySectionDim() {
+  seqEl.querySelectorAll('.track-row').forEach((row, i) => row.classList.toggle('asleep', !sectionDrumAwake(i)));
+}
+function updateSectionUI() {
+  document.querySelectorAll('#sectionStrip .sec-block').forEach((b, i) => {
+    const on = sections.enabled && i === sections.active;
+    b.classList.toggle('sec-on', on);
+    if (!on) { const f = b.querySelector('.sec-fill'); if (f) f.style.width = '0%'; }
+  });
+  applySectionDim();
+}
+renderSections();
 
 let dragTrack=-1, dragStep=-1, startY=0, startVel=0;
 $('#compactToggle').onclick = () => seqEl.parentElement.classList.toggle('compact-mode');
@@ -810,6 +894,8 @@ function updatePlayhead() {
   const activeStep = playMode === 'song' ? globalStep : currentStep;
   document.querySelectorAll('.step-dot').forEach(d=>d.classList.toggle('on',+d.dataset.i===activeStep));
   seqEl.querySelectorAll('.pad').forEach(p=>p.classList.toggle('step-on',+p.dataset.s===activeStep));
+  const secFill = document.querySelector('#sectionStrip .sec-block.sec-on .sec-fill');
+  if (secFill) { const total = sections.bars[sections.active] * 16; secFill.style.width = (isPlaying && total ? Math.max(0, Math.min(100, (1 - sectionStepsLeft / total) * 100)) : 0) + '%'; }
   document.querySelectorAll('#offbeatPads .ob-pad').forEach(p=>p.classList.toggle('step-on', offbeat.enabled && isPlaying && +p.dataset.s===offbeatStep));
   const ph = $('#pianoPlayhead');
   if (ph) {
@@ -968,11 +1054,11 @@ function renderMixer() {
 
 /* ================= Transport ================= */
 $('#playBtn').onclick = async () => { await initAudio(); if(audioCtx.state==='suspended') await audioCtx.resume(); isPlaying = !isPlaying; $('#playBtn').innerHTML = isPlaying?'<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14"/><rect x="14" y="5" width="4" height="14"/></svg><span class="hidden sm:inline">Pause</span>':'<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg><span class="hidden sm:inline">Play</span>'; if(isPlaying) startScheduler(); else stopScheduler(); };
-$('#stopBtn').onclick = ()=>{ isPlaying=false; stopScheduler(); currentStep=0; offbeatStep=0; updatePlayhead(); $('#playBtn').innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg><span class="hidden sm:inline">Play</span>'; };
+$('#stopBtn').onclick = ()=>{ isPlaying=false; stopScheduler(); currentStep=0; offbeatStep=0; sectionStepsLeft = sections.bars[sections.active] * 16; updateSectionUI(); updatePlayhead(); $('#playBtn').innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"/></svg><span class="hidden sm:inline">Play</span>'; };
 $('#bpm').oninput = e=> bpm = +e.target.value;
 $('#swing').oninput = e=> swing = +e.target.value;
 
-function startScheduler(){ offbeatStep = 0; nextNoteTime = audioCtx.currentTime + 0.05; schedulerTimer = setInterval(scheduler, 25); }
+function startScheduler(){ offbeatStep = 0; sectionStepsLeft = sections.bars[sections.active] * 16; nextNoteTime = audioCtx.currentTime + 0.05; schedulerTimer = setInterval(scheduler, 25); }
 function stopScheduler(){ clearInterval(schedulerTimer); }
 function scheduler(){
   const secondsPer16th = 60 / bpm / 4;
@@ -987,11 +1073,20 @@ function scheduler(){
        scheduleStep(currentStep, nextNoteTime, 'pattern');
        // Off-beat layer: same 16th-note clock, its own loop length (polyrhythm).
        if (offbeat.enabled && audioCtx) {
-         if (offbeat.pattern[offbeatStep] > 0.01) {
+         if (offbeat.pattern[offbeatStep] > 0.01 && sectionDrumAwake(offbeat.track)) {
            playSound(offbeat.track, nextNoteTime, sounds[offbeat.track], offbeat.pattern[offbeatStep]);
            flashOffbeatPad(offbeatStep);
          }
          offbeatStep = (offbeatStep + 1) % offbeat.steps;
+       }
+       // Song sections: count scheduled steps, advance at the section's bar count.
+       if (sections.enabled) {
+         sectionStepsLeft--;
+         if (sectionStepsLeft <= 0) {
+           sections.active = (sections.active + 1) % SECTIONS.length;
+           sectionStepsLeft = sections.bars[sections.active] * 16;
+           setTimeout(updateSectionUI, Math.max(0, (nextNoteTime - audioCtx.currentTime) * 1000));
+         }
        }
        const isSwing = currentStep % 2 === 1;
        const swingOffset = isSwing ? (swing/100 * secondsPer16th * 0.6) : 0;
@@ -1023,8 +1118,8 @@ function scheduler(){
 function scheduleStep(step, time, mode){
   if (!audioCtx) return;
   if(mode === 'pattern') {
-     for(let i=0;i<15;i++)if(pattern[i][step]>0.01){playSound(i,time,sounds[i],pattern[i][step]);flashPad(i,step)}
-     pianoPattern.filter(p=>p.step===step).forEach(p=> playSynthNote(p.track, p.note, time, p.vel, p.len));
+     for(let i=0;i<15;i++)if(pattern[i][step]>0.01 && sectionDrumAwake(i)){playSound(i,time,sounds[i],pattern[i][step]);flashPad(i,step)}
+     pianoPattern.filter(p=>p.step===step && sectionSynthAwake(p.track)).forEach(p=> playSynthNote(p.track, p.note, time, p.vel, p.len));
   } else {
      arrangement.forEach(a => {
         if(step >= a.startStep && step < a.startStep + a.length) {
