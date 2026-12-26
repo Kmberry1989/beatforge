@@ -1405,6 +1405,7 @@ function soJamMusicState() {
     voices: Object.assign({}, soTrackVoices),
     bend: (typeof soBendSerialize === 'function') ? soBendSerialize() : {},
     play: (typeof soPlaySerialize === 'function') ? soPlaySerialize() : null,
+    trackModes: (typeof soTrackModes !== 'undefined') ? JSON.parse(JSON.stringify(soTrackModes)) : {},
     updatedAt: Date.now(),
   };
 }
@@ -1449,6 +1450,7 @@ function soJamApplyMusic(m) {
     if (typeof m.littleHands === 'boolean' && m.littleHands !== soLittleHands) soSetLittleHands(m.littleHands);
     if (m.voices && typeof m.voices === 'object') { for (const id of SO_SYNTH_IDS) if (SO_VOICE_BY_ID[m.voices[id]]) soTrackVoices[id] = m.voices[id]; soPersistVoices(); const vsel = $('#soVoice'); if (vsel) vsel.value = soTrackVoices[currentPianoTrack]; }
     if (m.bend && typeof soBendLoad === 'function') soBendLoad(m.bend);
+    if (m.trackModes && typeof SO !== 'undefined' && SO.trackModes) SO.trackModes.load(m.trackModes);
     if (m.play && typeof soPlayLoad === 'function') soPlayLoad(m.play);
     renderSequencer(); drawPianoNotes(); renderPiano(); renderChordBar();
   } finally { SOJ.applyingRemote = false; }
@@ -7532,6 +7534,7 @@ async function soProjCapture() {
       timeline: soTlSerialize(),
       tracks: soTtSerialize(),
       library: { presets: JSON.parse(JSON.stringify(soLib.presets)) },
+      trackModes: JSON.parse(JSON.stringify(soTrackModes)),
       rig: { board: JSON.parse(JSON.stringify(soGt.board)), presets: JSON.parse(JSON.stringify(soGt.presets)) },
       projectClips: JSON.parse(JSON.stringify(projectClips)),
       arrangement: JSON.parse(JSON.stringify(arrangement)),
@@ -7659,6 +7662,7 @@ async function soProjApply(data) {
     });
     soLibPersist(); soVoicePickerRefresh();
   }
+  if (extra.trackModes) SO.trackModes.load(extra.trackModes);
   if (extra.rig) {
     if (Array.isArray(extra.rig.board) && extra.rig.board.length) soGt.board = extra.rig.board;
     if (Array.isArray(extra.rig.presets)) soGt.presets = extra.rig.presets;
@@ -12013,6 +12017,249 @@ SO.shade = {
 };
 
 
+/* ================= 23. Per-track drum playback modes =================
+   GarageBand-style: each drum row can run forward / reverse /
+   ping-pong / random, at half / normal / double / 1-3 / 3-2 rate,
+   with its own length (phasing), offset, and probability.
+   Defaults = classic behavior; old projects unchanged. */
+let soTrackModes = {};   // trackId -> {dir, rate, len, offset, prob}
+const soTmPhase = {};    // trackId -> fractional position accumulator
+function soTmDefault() { return { dir: 'fwd', rate: 1, len: 0, offset: 0, prob: 1 }; }
+function soTmFor(id) { return soTrackModes[id] || soTmDefault(); }
+function soTmActive(id) {
+  const m = soTrackModes[id];
+  return !!m && (m.dir !== 'fwd' || m.rate !== 1 || m.len > 0 || m.offset !== 0 || m.prob < 1);
+}
+function soTmAnyActive() { return trackDefs.some(t => soTmActive(t.id)); }
+function soTmMapStep(m, pos, patternLen) {
+  const L = m.len > 0 ? Math.min(m.len, patternLen) : patternLen;
+  let p = ((pos % L) + L) % L;
+  if (m.dir === 'rev') p = L - 1 - p;
+  else if (m.dir === 'ping') {
+    const period = Math.max(1, 2 * L - 2);
+    const q = ((pos % period) + period) % period;
+    p = q < L ? q : period - q;
+  } else if (m.dir === 'rand') {
+    p = Math.floor(Math.random() * L);
+  }
+  return (p + (m.offset || 0)) % patternLen;
+}
+/* Advance one row for this scheduler step; returns [{step, at}] hits
+   where at is 0..1 fraction of the step for double-rate substeps. */
+function soTmAdvance(id, patternLen) {
+  const m = soTmFor(id);
+  if (soTmPhase[id] == null) soTmPhase[id] = 0;
+  const hits = [];
+  const start = soTmPhase[id];
+  const end = start + m.rate;
+  let k = Math.ceil(start - 1e-9);
+  if (Math.abs(k - start) < 1e-9) k = Math.round(start);
+  for (; k < end - 1e-9 || Math.abs(k - start) < 1e-9; k++) {
+    if (k >= end && Math.abs(k - start) > 1e-9) break;
+    hits.push({ step: soTmMapStep(m, k, patternLen), at: m.rate ? (k - start) / m.rate : 0 });
+    if (m.rate <= 1) break;
+  }
+  soTmPhase[id] = end;
+  return hits;
+}
+function soTmResetPhases() { for (const id in soTmPhase) delete soTmPhase[id]; }
+const _soTmScheduleStep = scheduleStep;
+scheduleStep = function (step, time, mode) {
+  if (!soTmAnyActive()) { _soTmScheduleStep(step, time, mode); return; }
+  const stepDur = 60 / bpm / 4;
+  if (mode === 'pattern') {
+    const patternLen = patternLengthBars * 16;
+    const saved = {};
+    trackDefs.forEach((tr, i) => {
+      if (soTmActive(tr.id) && pattern[i]) { saved[i] = pattern[i]; pattern[i] = pattern[i].map(() => 0); }
+    });
+    try { _soTmScheduleStep(step, time, mode); }
+    finally { for (const i in saved) pattern[i] = saved[i]; }
+    trackDefs.forEach((tr, i) => {
+      if (!soTmActive(tr.id) || !pattern[i]) return;
+      if (typeof sectionDrumAwake === 'function' && !sectionDrumAwake(i)) return;
+      const m = soTmFor(tr.id);
+      soTmAdvance(tr.id, patternLen).forEach(h => {
+        const vel = pattern[i][h.step] || 0;
+        if (vel > 0.01 && Math.random() <= m.prob) {
+          playSound(i, time + h.at * stepDur, sounds[i], vel);
+          if (h.at === 0) flashPad(i, h.step);
+          soTmMarkRow(i, h.step);
+        }
+      });
+    });
+    return;
+  }
+  /* song mode: apply modes inside seq clips */
+  const savedClips = [];
+  arrangement.forEach(a => {
+    const clip = projectClips[a.clipId];
+    if (!clip || clip.type !== 'seq') return;
+    trackDefs.forEach((tr, i) => {
+      if (soTmActive(tr.id) && clip.data[i]) {
+        savedClips.push({ clip, i, row: clip.data[i] });
+        clip.data[i] = clip.data[i].map(() => 0);
+      }
+    });
+  });
+  try { _soTmScheduleStep(step, time, mode); }
+  finally { savedClips.forEach(s2 => { s2.clip.data[s2.i] = s2.row; }); }
+  arrangement.forEach(a => {
+    if (step < a.startStep || step >= a.startStep + a.length) return;
+    const clip = projectClips[a.clipId];
+    if (!clip || clip.type !== 'seq') return;
+    trackDefs.forEach((tr, i) => {
+      if (!soTmActive(tr.id) || !clip.data[i]) return;
+      const m = soTmFor(tr.id);
+      soTmAdvance(tr.id, a.length).forEach(h => {
+        const vel = clip.data[i][h.step] || 0;
+        if (vel > 0.01 && Math.random() <= m.prob) {
+          playSound(i, time + h.at * stepDur, sounds[i], vel);
+        }
+      });
+    });
+  });
+};
+function soTmMarkRow(i, step) {
+  const pad = document.querySelector('.pad[data-t="' + i + '"][data-s="' + step + '"]');
+  if (pad) {
+    pad.classList.add('so-tm-now');
+    setTimeout(() => pad.classList.remove('so-tm-now'), 140);
+  }
+}
+function soTmBadge(m) {
+  const parts = [];
+  if (m.dir !== 'fwd') parts.push({ rev: 'REV', ping: 'PING', rand: 'RND' }[m.dir]);
+  if (m.rate !== 1) parts.push(m.rate === 0.5 ? '1/2x' : m.rate === 2 ? '2x' : m.rate < 1 ? '1/3x' : '3/2x');
+  if (m.len > 0) parts.push(m.len + 'st');
+  if (m.offset) parts.push('+' + m.offset);
+  if (m.prob < 1) parts.push(Math.round(m.prob * 100) + '%');
+  return parts.join(' ');
+}
+function soTmDecorate() {
+  document.querySelectorAll('.track-row').forEach((row, i) => {
+    const tr = trackDefs[i];
+    if (!tr) return;
+    const label = row.querySelector('.track-label');
+    if (!label) return;
+    let badge = label.querySelector('.so-tm-badge');
+    if (!badge) {
+      badge = document.createElement('button');
+      badge.className = 'so-tm-badge';
+      badge.style.cssText = 'font-size:10px;font-weight:700;color:#facc15;background:rgba(250,204,21,.12);border:1px solid rgba(250,204,21,.4);border-radius:999px;padding:2px 7px;margin-top:3px;min-height:24px';
+      badge.title = 'Track playback mode';
+      label.appendChild(badge);
+    }
+    const active = soTmActive(tr.id);
+    badge.textContent = active ? soTmBadge(soTmFor(tr.id)) : 'mode';
+    badge.style.opacity = active ? '1' : '0.45';
+    badge.onclick = e => { e.stopPropagation(); soTmOpenPopover(tr.id, badge); };
+  });
+}
+let soTmPopTrack = null;
+function soTmOpenPopover(trackId, anchor) {
+  soTmPopTrack = trackId;
+  let pop = $('#soTmPop');
+  if (!pop) {
+    pop = document.createElement('div');
+    pop.id = 'soTmPop';
+    pop.style.cssText = 'position:fixed;z-index:97;background:#09090b;border:1px solid #27272a;border-radius:16px;padding:14px;width:min(340px,calc(100vw - 24px));box-shadow:0 12px 40px rgba(0,0,0,.7)';
+    document.body.appendChild(pop);
+    document.addEventListener('pointerdown', e => {
+      if (pop.style.display !== 'none' && !pop.contains(e.target) &&
+          !e.target.classList.contains('so-tm-badge')) pop.style.display = 'none';
+    }, true);
+  }
+  const r = anchor.getBoundingClientRect();
+  pop.style.left = Math.max(12, Math.min(r.left, window.innerWidth - 352)) + 'px';
+  pop.style.top = Math.min(r.bottom + 8, window.innerHeight - 380) + 'px';
+  pop.style.display = 'block';
+  soTmRenderPop();
+}
+function soTmRenderPop() {
+  const pop = $('#soTmPop');
+  if (!pop || !soTmPopTrack) return;
+  const tr = trackDefs.find(t => t.id === soTmPopTrack);
+  const m = Object.assign(soTmDefault(), soTrackModes[soTmPopTrack] || {});
+  const seg = (attr, val, label, on) =>
+    '<button data-tm-' + attr + '="' + val + '" aria-pressed="' + on + '" style="flex:1;min-height:48px;border-radius:12px;font-size:13px;font-weight:700;' +
+    (on ? 'background:#059669;color:#fff;border:1px solid #059669' : 'background:#18181b;color:#d4d4d8;border:1px solid #27272a') + '">' + label + '</button>';
+  pop.innerHTML =
+    '<div style="font-size:15px;font-weight:700;color:#fff;margin-bottom:10px">' + soEsc(tr.name) + ' playback</div>' +
+    '<div style="font-size:12px;color:#71717a;margin-bottom:6px">Direction</div>' +
+    '<div style="display:flex;gap:6px">' +
+      seg('dir', 'fwd', 'Forward', m.dir === 'fwd') + seg('dir', 'rev', 'Reverse', m.dir === 'rev') +
+      seg('dir', 'ping', 'Ping-pong', m.dir === 'ping') + seg('dir', 'rand', 'Random', m.dir === 'rand') +
+    '</div>' +
+    '<div style="font-size:12px;color:#71717a;margin:12px 0 6px">Speed</div>' +
+    '<div style="display:flex;gap:6px">' +
+      seg('rate', '0.3333', '1/3x', Math.abs(m.rate - 1 / 3) < 0.01) +
+      seg('rate', '0.5', 'Half', m.rate === 0.5) +
+      seg('rate', '1', 'Normal', m.rate === 1) +
+      seg('rate', '1.5', '3/2x', m.rate === 1.5) +
+      seg('rate', '2', 'Double', m.rate === 2) +
+    '</div>' +
+    '<div style="display:flex;align-items:center;gap:8px;margin:14px 0">' +
+      '<span style="flex:1;font-size:13px;color:#a1a1aa">Length steps</span>' +
+      '<button data-tm-len="-1" style="min-width:48px;min-height:48px;border-radius:12px;background:#18181b;color:#fff;border:1px solid #27272a;font-size:18px">-</button>' +
+      '<span style="min-width:44px;text-align:center;font-weight:700;color:#fff">' + (m.len || 'Full') + '</span>' +
+      '<button data-tm-len="1" style="min-width:48px;min-height:48px;border-radius:12px;background:#18181b;color:#fff;border:1px solid #27272a;font-size:18px">+</button>' +
+    '</div>' +
+    '<div style="display:flex;align-items:center;gap:8px;margin:10px 0">' +
+      '<span style="flex:1;font-size:13px;color:#a1a1aa">Offset steps</span>' +
+      '<button data-tm-off="-1" style="min-width:48px;min-height:48px;border-radius:12px;background:#18181b;color:#fff;border:1px solid #27272a;font-size:18px">-</button>' +
+      '<span style="min-width:44px;text-align:center;font-weight:700;color:#fff">' + m.offset + '</span>' +
+      '<button data-tm-off="1" style="min-width:48px;min-height:48px;border-radius:12px;background:#18181b;color:#fff;border:1px solid #27272a;font-size:18px">+</button>' +
+    '</div>' +
+    '<div style="display:flex;align-items:center;gap:8px;margin:10px 0">' +
+      '<span style="min-width:76px;font-size:13px;color:#a1a1aa">Chance</span>' +
+      '<input id="soTmProb" type="range" min="0.1" max="1" step="0.05" value="' + m.prob + '" style="flex:1;height:44px;accent-color:#059669">' +
+      '<span style="min-width:44px;text-align:right;font-weight:700;color:#fff">' + Math.round(m.prob * 100) + '%</span>' +
+    '</div>' +
+    '<button id="soTmReset" style="width:100%;min-height:48px;border-radius:12px;background:transparent;color:#f87171;border:1px solid #3f1d1d;font-weight:600;margin-top:6px">Reset track</button>';
+  const set = patch => {
+    soTrackModes[soTmPopTrack] = Object.assign(soTmDefault(), soTrackModes[soTmPopTrack] || {}, patch);
+    soTmPhase[soTmPopTrack] = 0;
+    soTmDecorate();
+    soTmRenderPop();
+  };
+  pop.querySelectorAll('[data-tm-dir]').forEach(b => b.onclick = () => set({ dir: b.dataset.tmDir }));
+  pop.querySelectorAll('[data-tm-rate]').forEach(b => b.onclick = () => set({ rate: Number(b.dataset.tmRate) }));
+  pop.querySelectorAll('[data-tm-len]').forEach(b => b.onclick = () => {
+    const cur = m.len || patternLengthBars * 16;
+    let next = cur + Number(b.dataset.tmLen);
+    if (next >= patternLengthBars * 16) next = 0;
+    if (next < 2) next = 2;
+    set({ len: next });
+  });
+  pop.querySelectorAll('[data-tm-off]').forEach(b => b.onclick = () =>
+    set({ offset: Math.max(0, Math.min(31, m.offset + Number(b.dataset.tmOff))) }));
+  pop.querySelector('#soTmProb').oninput = e => set({ prob: Number(e.target.value) });
+  pop.querySelector('#soTmReset').onclick = () => {
+    delete soTrackModes[soTmPopTrack];
+    soTmDecorate(); soTmRenderPop();
+  };
+}
+function soBuildTrackModes() {
+  if ($('#soTmStyle')) return;
+  const style = document.createElement('style');
+  style.id = 'soTmStyle';
+  style.textContent = '.pad.so-tm-now{outline:2px solid #facc15;outline-offset:-2px}';
+  document.head.appendChild(style);
+  const _render = renderSequencer;
+  renderSequencer = function () { _render(); soTmDecorate(); };
+  soTmDecorate();
+}
+SO.trackModes = {
+  state: () => soTrackModes, set: (id, patch) => {
+    soTrackModes[id] = Object.assign(soTmDefault(), soTrackModes[id] || {}, patch);
+    soTmPhase[id] = 0; soTmDecorate();
+  },
+  advance: soTmAdvance, mapStep: soTmMapStep, reset: soTmResetPhases,
+  load: data => { soTrackModes = data || {}; soTmResetPhases(); soTmDecorate(); },
+};
+
+
 /* ================= Settings — dynamics, display, layout =================
    Kyle, Dec 26 2026: mobile-friendly dynamics (Off / 25 / 50 / 75 / 100%
    velocity, desktop too), a Settings specificity switch to the fine
@@ -12317,6 +12564,7 @@ soBuildLibrary();
 soBuildGuitarist();
 soBuildTunerMetro();
 soBuildBeatShade();
+soBuildTrackModes();
 soBuildSettings();
 renderSampleList();
 soJamInit();
