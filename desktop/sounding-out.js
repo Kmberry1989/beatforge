@@ -8037,6 +8037,16 @@ async function soProjInit() {
       await soProjSaveIndex();
     }
   }
+  /* boot state is the current project's legacy slot; mark it loaded
+     so autosave and Save target it without a confirm */
+  if (soProjIndex.currentId) {
+    soProjLoadedId = soProjIndex.currentId;
+    /* restore the current (autosaved) project on boot */
+    try {
+      const rec = await soProjDbGet('proj:' + soProjIndex.currentId);
+      if (rec && rec.data) await soProjApply(rec.data);
+    } catch (e) { console.warn('boot restore failed', e); }
+  }
   soProjMarkSaved();
   soProjRenderList();
 }
@@ -13004,6 +13014,107 @@ SO.account = {
 };
 
 
+/* ================= 27. Autosave =================
+   Periodic autosave when dirty (default 60s), plus on
+   visibilitychange/beforeunload. Only the project on screen is
+   written (loaded-id guard). Before each autosave overwrites, the
+   previous record rotates into a backup slot, so the last manual
+   save stays recoverable. Subtle Saved HH:MM indicator. */
+let soAutosave = { on: true, intervalSec: 60, lastSavedAt: 0, saving: false };
+try {
+  const saved = JSON.parse(localStorage.getItem('so-autosave') || 'null');
+  if (saved) soAutosave = Object.assign(soAutosave, saved, { saving: false });
+} catch (e) {}
+function soAutosavePersist() {
+  try {
+    localStorage.setItem('so-autosave', JSON.stringify(
+      { on: soAutosave.on, intervalSec: soAutosave.intervalSec }));
+  } catch (e) {}
+}
+function soAutosaveIndicator() {
+  const el = $('#soAutosaveAt');
+  if (!el) return;
+  el.textContent = soAutosave.lastSavedAt
+    ? 'Saved ' + new Date(soAutosave.lastSavedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+    : '';
+}
+async function soAutosaveNow(reason) {
+  if (!soAutosave.on || soAutosave.saving) return false;
+  const cur = soProjCurrent();
+  /* guard: only autosave the project actually on screen; an
+     untitled/new project autosaves into its own record once */
+  if (cur && soProjLoadedId !== cur.id) return false;
+  if (!soProjDirty && reason !== 'force') return false;
+  soAutosave.saving = true;
+  try {
+    if (cur) {
+      /* rotate previous record into backup slot first */
+      const prev = await soProjDbGet('proj:' + cur.id);
+      if (prev) await soProjDbPut('proj-backup:' + cur.id,
+        Object.assign({}, prev, { backedUpAt: Date.now() }));
+    }
+    const data = await soProjCapture();
+    let meta = cur;
+    if (!meta) {
+      meta = { id: 'p' + soUid(), name: 'Untitled', created: Date.now(), modified: Date.now(), size: 0 };
+      soProjIndex.projects.push(meta);
+      soProjIndex.currentId = meta.id;
+    }
+    await soProjWriteRecord(meta, data);
+    soProjLoadedId = meta.id;
+    try { await saveProjectDB(); await soSaveExtension(); } catch (e) {}
+    soProjMarkSaved();
+    soProjRenderList();
+    soAutosave.lastSavedAt = Date.now();
+    soAutosaveIndicator();
+    return true;
+  } catch (e) {
+    console.warn('autosave failed', e);
+    return false;
+  } finally {
+    soAutosave.saving = false;
+  }
+}
+async function soAutosaveRestoreBackup() {
+  const cur = soProjCurrent();
+  if (!cur) return false;
+  const backup = await soProjDbGet('proj-backup:' + cur.id);
+  if (!backup || !backup.data) { toast('No backup yet'); return false; }
+  await soProjApply(backup.data);
+  soProjLoadedId = cur.id;
+  soProjMarkSaved();
+  toast('Restored backup from ' +
+    new Date(backup.backedUpAt || backup.modified).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }));
+  return true;
+}
+let soAutosaveTimer = null;
+function soAutosaveArm() {
+  if (soAutosaveTimer) clearInterval(soAutosaveTimer);
+  if (!soAutosave.on || !soAutosave.intervalSec) return;
+  soAutosaveTimer = setInterval(() => soAutosaveNow('interval'),
+    soAutosave.intervalSec * 1000);
+}
+function soBuildAutosave() {
+  if ($('#soAutosaveAt')) return;
+  const nameEl = $('#soProjName');
+  const ind = document.createElement('span');
+  ind.id = 'soAutosaveAt';
+  ind.style.cssText = 'font-size:11px;color:#71717a;margin-left:6px;white-space:nowrap';
+  if (nameEl && nameEl.parentNode) nameEl.after(ind);
+  else document.body.appendChild(ind);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') soAutosaveNow('hidden');
+  });
+  window.addEventListener('beforeunload', () => { soAutosaveNow('unload'); });
+  soAutosaveArm();
+}
+SO.autosave = {
+  now: soAutosaveNow, state: () => soAutosave,
+  set: patch => { Object.assign(soAutosave, patch); soAutosavePersist(); soAutosaveArm(); },
+  restoreBackup: soAutosaveRestoreBackup,
+};
+
+
 /* ================= Settings — dynamics, display, layout =================
    Kyle, Dec 26 2026: mobile-friendly dynamics (Off / 25 / 50 / 75 / 100%
    velocity, desktop too), a Settings specificity switch to the fine
@@ -13165,6 +13276,11 @@ function soSettingsRender() {
     '<div style="display:flex;gap:6px;margin-bottom:8px">' + modeBtn('simple', 'Simple') + modeBtn('specific', 'Specific') + '</div>' +
     dyn +
     '<div style="font-size:12px;font-weight:700;letter-spacing:.08em;color:#71717a;text-transform:uppercase;margin:20px 0 4px">Display</div>' +
+    '<div style="display:flex;gap:6px;margin:6px 0">' +
+      [[30,'30s'],[60,'1m'],[120,'2m'],[300,'5m'],[0,'Off']].map(([v,l]) =>
+        '<button data-autosave-int="' + v + '" aria-pressed="' + ((soAutosave.on ? soAutosave.intervalSec : 0) === v) + '" style="flex:1;min-height:48px;border-radius:12px;font-size:14px;font-weight:600;' +
+        ((soAutosave.on ? soAutosave.intervalSec : 0) === v ? 'background:#059669;color:#fff;border:1px solid #059669' : 'background:#18181b;color:#d4d4d8;border:1px solid #27272a') + '">Autosave ' + l + '</button>').join('') +
+    '</div>' +
     '<button id="soShadeToggle" aria-pressed="' + (typeof soShadeOn !== 'undefined' && soShadeOn) + '" style="width:100%;min-height:48px;margin:6px 0;border-radius:12px;font-size:15px;font-weight:600;' +
       ((typeof soShadeOn !== 'undefined' && soShadeOn) ? 'background:#059669;color:#fff;border:1px solid #059669' : 'background:#18181b;color:#d4d4d8;border:1px solid #27272a') +
       '">Beat shading ' + ((typeof soShadeOn !== 'undefined' && soShadeOn) ? 'on' : 'off') + '</button>' +
@@ -13218,6 +13334,11 @@ function soSettingsRender() {
     soSettings.layout.sizes = soSettings.layout.sizes || {};
     soSettings.layout.sizes[tab] = size;
     soSettingsPersist(); soLayoutApply(); soSettingsRender();
+  });
+  body.querySelectorAll('[data-autosave-int]').forEach(b => b.onclick = () => {
+    const v = Number(b.dataset.autosaveInt);
+    SO.autosave.set(v ? { on: true, intervalSec: v } : { on: false });
+    soSettingsRender();
   });
   const shadeTgl = $('#soShadeToggle');
   if (shadeTgl) shadeTgl.onclick = () => { SO.shade.set(!SO.shade.on()); soSettingsRender(); };
@@ -13312,6 +13433,7 @@ soBuildTrackModes();
 soBuildDragCopy();
 soBuildPatternBank();
 soBuildAccounts();
+soBuildAutosave();
 soBuildSettings();
 renderSampleList();
 soJamInit();
