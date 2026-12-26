@@ -12456,6 +12456,230 @@ SO.dragCopy = {
 };
 
 
+/* ================= 25. Pattern Bank =================
+   Factory rhythms by style (authored data, read-only) + user
+   patterns (the quick-pattern library from drag-copy, unified).
+   Audition plays a preview without touching the pattern; Apply
+   replaces or merges. Mini-grid thumbnails, search/filter. */
+/* step strings: X=1, x=.7, .=0, o=.45 ghost */
+const SO_FACTORY_PATTERNS = [
+  { name: 'Rock Steady', style: 'Rock', bpm: 120, rows: {
+    kick: 'X...X...X...X...', snare: '....X.......X...', chat: 'x.x.x.x.x.x.x.x.', crash: 'X...............' } },
+  { name: 'Rock Drive', style: 'Rock', bpm: 140, rows: {
+    kick: 'X..X..X.X..X..X.', snare: '....X.......X...', chat: 'xxxxxxxxxxxxxxxx', ohat: '..............x.' } },
+  { name: 'Funk Pocket', style: 'Funk', bpm: 98, rows: {
+    kick: 'X.....X..X......', snare: '....X..o....X.o.', chat: 'x.xxx.x.x.xxx.x.', perc: '..x...x...x...x.' } },
+  { name: 'Funk Ghosts', style: 'Funk', bpm: 104, rows: {
+    kick: 'X..o..X...o.X...', snare: 'o...X..oo...X..o', chat: 'xxxxxxxxxxxxxxxx', rim: '..x...x...x...x.' } },
+  { name: 'Boom Bap', style: 'Hip-Hop', bpm: 90, rows: {
+    kick: 'X.....X...X.....', snare: '....X.......X...', chat: 'x.x.x.x.x.x.x.x.', perc: '......x.......x.' } },
+  { name: 'Trap Hats', style: 'Hip-Hop', bpm: 140, rows: {
+    kick: 'X.....X...X.....', snare: '........X.......', chat: 'x.xxx.xxxxx.xxx.', sub: 'X...............' } },
+  { name: 'Four Floor', style: 'House', bpm: 124, rows: {
+    kick: 'X...X...X...X...', clap: '....X.......X...', ohat: '..x...x...x...x.', chat: 'x.x.x.x.x.x.x.x.' } },
+  { name: 'Techno Pulse', style: 'House', bpm: 132, rows: {
+    kick: 'X...X...X...X...', chat: '..x...x...x...x..', ride: 'x.x.x.x.x.x.x.x.', perc: '....x.......x...' } },
+  { name: 'Jazz Swing', style: 'Jazz', bpm: 132, swing: 35, rows: {
+    kick: 'X.......X.......', snare: '..o...o...o...o.', ride: 'x..x.x..x..x.x..', chat: '....x.......x...' } },
+  { name: 'Jazz Brushes', style: 'Jazz', bpm: 96, swing: 30, rows: {
+    kick: 'X.....o.X.....o.', snare: '..x...x...x...x.', ride: 'x.x.x.x.x.x.x.x.', perc: '....o.......o...' } },
+  { name: 'Train Beat', style: 'Country', bpm: 112, rows: {
+    kick: 'X...X...X...X...', snare: 'x.xxx.xxx.xxx.xx', chat: 'x.x.x.x.x.x.x.x.' } },
+  { name: 'Country Two-Step', style: 'Country', bpm: 128, rows: {
+    kick: 'X.......X.......', snare: '....X.......X...', chat: 'x.x.x.x.x.x.x.x.', perc: '..x...x...x...x.' } },
+  { name: 'Son Clave', style: 'Latin', bpm: 100, rows: {
+    clave: 'X..X..X...X.X...', kick: 'X......X..X.....', perc: 'x.x.x.x.x.x.x.x.', cowbell: '..x...x...x...x.' } },
+  { name: 'Bossa Nova', style: 'Latin', bpm: 132, rows: {
+    kick: 'X......X..X.....', rim: 'X..X..X...X.X...', chat: 'x.x.x.x.x.x.x.x.', shaker: 'xxxxxxxxxxxxxxxx' } },
+  { name: 'One Drop', style: 'Reggae', bpm: 76, rows: {
+    kick: '........X.......', rim: '........X.......', chat: 'x.x.x.x.x.x.x.x.', perc: '..x...x...x...x.' } },
+  { name: 'Steppers', style: 'Reggae', bpm: 82, rows: {
+    kick: 'X...X...X...X...', snare: '....X.......X...', chat: '..x...x...x...x..' } },
+  { name: 'Double Kick', style: 'Metal', bpm: 160, rows: {
+    kick: 'xxxxxxxxxxxxxxxx', snare: '....X.......X...', chat: 'x.x.x.x.x.x.x.x.', crash: 'X...............' } },
+  { name: 'Metal Gallop', style: 'Metal', bpm: 150, rows: {
+    kick: 'X.XX.XX.XX.XX.XX', snare: '....X.......X...', ride: 'x.x.x.x.x.x.x.x.' } },
+  { name: 'Lo-Fi Dust', style: 'Lo-Fi', bpm: 78, swing: 22, rows: {
+    kick: 'X....x....X.....', snare: '....X.......X..o', chat: 'x..x..x.x..x..x.', perc: '......o.......o.' } },
+  { name: 'Lo-Fi Rain', style: 'Lo-Fi', bpm: 72, swing: 18, rows: {
+    kick: 'X.......X..x....', snare: '....x.......x...', shaker: 'x.x.x.x.x.x.x.x.', perc: '..o.......o.....' } },
+];
+function soPatternSteps(str) {
+  return [...str].map(c => c === 'X' ? 1 : c === 'x' ? 0.7 : c === 'o' ? 0.45 : 0);
+}
+function soBankApply(pat, merge) {
+  soDragSnapshot();
+  const total = patternLengthBars * 16;
+  trackDefs.forEach((tr, i) => {
+    if (tr.id === 'audio_in') return;
+    const rowStr = pat.rows[tr.id];
+    const steps = rowStr ? soPatternSteps(rowStr) : null;
+    for (let s = 0; s < total; s++) {
+      while (pattern[i].length <= s) pattern[i].push(0);
+      const v = steps ? steps[s % steps.length] : 0;
+      pattern[i][s] = merge ? Math.max(pattern[i][s] || 0, v) : v;
+    }
+  });
+  if (pat.bpm) { bpm = pat.bpm; const b = $('#bpm'); if (b) b.value = bpm; }
+  if (pat.swing != null) { swing = pat.swing; const sw = $('#swing'); if (sw) sw.value = swing; }
+  renderSequencer();
+}
+let soBankAudition = null;
+async function soBankAuditionPlay(pat) {
+  await initAudio();
+  soBankAuditionStop();
+  const stepDur = 60 / (pat.bpm || bpm) / 4;
+  const start = audioCtx.currentTime + 0.05;
+  let count = 0;
+  trackDefs.forEach((tr, i) => {
+    const rowStr = pat.rows[tr.id];
+    if (!rowStr) return;
+    soPatternSteps(rowStr).forEach((v, s) => {
+      if (v > 0.01) { playSound(i, start + s * stepDur, sounds[i], v); count++; }
+    });
+  });
+  soBankAudition = { name: pat.name, count, until: start + 16 * stepDur };
+  return count;
+}
+function soBankAuditionStop() { soBankAudition = null; }
+let soBankFilter = 'All', soBankSearch = '', soBankMerge = false;
+function soBankRender() {
+  const host = $('#soBankBody');
+  if (!host) return;
+  const styles = ['All', ...new Set(SO_FACTORY_PATTERNS.map(p => p.style)), 'Mine'];
+  const thumb = rows => {
+    const ids = Object.keys(rows).slice(0, 4);
+    return '<canvas data-bank-thumb width="96" height="32" style="border-radius:6px;background:#000;flex:none"></canvas>' +
+      '<span data-bank-rows="' + soEsc(JSON.stringify(rows)) + '" style="display:none"></span>';
+  };
+  const card = (pat, mine, idx) =>
+    '<div style="display:flex;align-items:center;gap:10px;padding:8px;border:1px solid #18181b;border-radius:12px;margin-bottom:6px;background:#09090b">' +
+      thumb(pat.rows) +
+      '<div style="flex:1;min-width:0"><div style="font-size:14px;font-weight:700;color:#fff;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' +
+        soEsc(pat.name) + '</div><div style="font-size:12px;color:#71717a">' +
+        (mine ? 'Mine' : pat.style + (pat.bpm ? ' · ' + pat.bpm + ' BPM' : '')) + '</div></div>' +
+      '<button data-bank-audition="' + (mine ? 'mine:' + pat.id : 'factory:' + idx) + '" style="' + SO_TT_BTN + '">Hear</button>' +
+      '<button data-bank-apply="' + (mine ? 'mine:' + pat.id : 'factory:' + idx) + '" style="' + SO_TT_BTN_ON + '">Apply</button>' +
+      (mine
+        ? '<button data-bank-up="' + pat.id + '" aria-label="Move up" style="min-width:44px;min-height:44px;border-radius:10px;background:#18181b;color:#d4d4d8;border:1px solid #27272a">↑</button>' +
+          '<button data-bank-del="' + pat.id + '" aria-label="Delete" style="min-width:44px;min-height:44px;border-radius:10px;background:#18181b;color:#f87171;border:1px solid #27272a">✕</button>'
+        : '') +
+    '</div>';
+  const factory = SO_FACTORY_PATTERNS
+    .map((p, i) => ({ p, i }))
+    .filter(({ p }) => (soBankFilter === 'All' || p.style === soBankFilter) &&
+      p.name.toLowerCase().includes(soBankSearch.toLowerCase()));
+  const mine = soQuickPatterns
+    .filter(q => q.name.toLowerCase().includes(soBankSearch.toLowerCase()))
+    .map(q => ({
+      id: q.id, name: q.name,
+      rows: Object.fromEntries(q.rows.map(r => [r.track,
+        r.steps.map(v => v > 0.85 ? 'X' : v > 0.55 ? 'x' : v > 0.01 ? 'o' : '.').join('')])),
+    }));
+  host.innerHTML =
+    '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px">' +
+      styles.map(st => '<button data-bank-filter="' + st + '" aria-pressed="' + (soBankFilter === st) + '" style="min-height:44px;padding:0 14px;border-radius:999px;font-size:13px;font-weight:700;' +
+        (soBankFilter === st ? 'background:#059669;color:#fff;border:1px solid #059669' : 'background:#18181b;color:#d4d4d8;border:1px solid #27272a') + '">' + st + '</button>').join('') +
+    '</div>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px">' +
+      '<input id="soBankSearch" type="text" placeholder="Search patterns" value="' + soEsc(soBankSearch) + '" style="flex:1;min-width:140px;height:48px;padding:0 12px;border-radius:12px;background:#18181b;border:1px solid #27272a;color:#fff">' +
+      '<button id="soBankMerge" aria-pressed="' + soBankMerge + '" style="' + (soBankMerge ? SO_TT_BTN_ON : SO_TT_BTN) + '">' +
+        (soBankMerge ? 'Merge on' : 'Replace') + '</button>' +
+      '<button id="soBankSaveMine" style="' + SO_TT_BTN + '">Save current</button>' +
+    '</div>' +
+    (soBankFilter !== 'Mine' ? factory.map(({ p, i }) => card(p, false, i)).join('') : '') +
+    (soBankFilter === 'All' || soBankFilter === 'Mine'
+      ? (mine.length ? '<div style="font-size:12px;font-weight:700;letter-spacing:.08em;color:#71717a;text-transform:uppercase;margin:12px 0 6px">Mine</div>' +
+          mine.map(p => card(p, true, 0)).join('')
+        : '<div style="font-size:13px;color:#71717a;padding:8px 0">No saved patterns yet. Save current, or drag-select a region in the sequencer.</div>')
+      : '');
+  /* thumbnails */
+  host.querySelectorAll('[data-bank-thumb]').forEach(cv => {
+    const rows = JSON.parse(cv.nextElementSibling.dataset.bankRows);
+    const g = cv.getContext('2d');
+    Object.values(rows).slice(0, 4).forEach((str, r) => {
+      [...str].forEach((c, s) => {
+        if (c === '.') return;
+        g.fillStyle = ['#ff3b82', '#00e5ff', '#ffe75c', '#a1a1aa'][r] || '#34d399';
+        g.globalAlpha = c === 'X' ? 1 : c === 'x' ? 0.7 : 0.45;
+        g.fillRect(s * 6 + 1, r * 8 + 1, 4, 6);
+      });
+    });
+    g.globalAlpha = 1;
+  });
+  host.querySelectorAll('[data-bank-filter]').forEach(b => b.onclick = () => {
+    soBankFilter = b.dataset.bankFilter; soBankRender();
+  });
+  const search = host.querySelector('#soBankSearch');
+  search.oninput = () => { soBankSearch = search.value; soBankRender();
+    const el = $('#soBankSearch'); el.focus(); el.setSelectionRange(el.value.length, el.value.length); };
+  host.querySelector('#soBankMerge').onclick = () => { soBankMerge = !soBankMerge; soBankRender(); };
+  host.querySelector('#soBankSaveMine').onclick = () => {
+    const qp = soQuickSave();
+    qp.rows = trackDefs.filter(t => t.id !== 'audio_in')
+      .map(tr => ({ track: tr.id, steps: (pattern[trackDefs.indexOf(tr)] || []).slice(0, 16) }));
+    soQuickPersist();
+    soBankRender();
+  };
+  const resolve = key => {
+    if (key.startsWith('factory:')) return SO_FACTORY_PATTERNS[Number(key.slice(8))];
+    const qp = soQuickPatterns.find(q => q.id === key.slice(5));
+    if (!qp) return null;
+    return { name: qp.name, rows: Object.fromEntries(qp.rows.map(r => [r.track,
+      r.steps.map(v => v > 0.85 ? 'X' : v > 0.55 ? 'x' : v > 0.01 ? 'o' : '.').join('')])) };
+  };
+  host.querySelectorAll('[data-bank-audition]').forEach(b => b.onclick = () => {
+    const pat = resolve(b.dataset.bankAudition);
+    if (pat) soBankAuditionPlay(pat);
+  });
+  host.querySelectorAll('[data-bank-apply]').forEach(b => b.onclick = () => {
+    const pat = resolve(b.dataset.bankApply);
+    if (pat) { soBankApply(pat, soBankMerge); toast(pat.name + (soBankMerge ? ' merged' : ' applied')); }
+  });
+  host.querySelectorAll('[data-bank-up]').forEach(b => b.onclick = () => {
+    const i = soQuickPatterns.findIndex(q => q.id === b.dataset.bankUp);
+    if (i > 0) { [soQuickPatterns[i - 1], soQuickPatterns[i]] = [soQuickPatterns[i], soQuickPatterns[i - 1]]; soQuickPersist(); soBankRender(); }
+  });
+  host.querySelectorAll('[data-bank-del]').forEach(b => b.onclick = () => {
+    soQuickPatterns = soQuickPatterns.filter(q => q.id !== b.dataset.bankDel);
+    soQuickPersist(); soBankRender();
+  });
+}
+function soBankOpen() {
+  let ov = $('#soBankOverlay');
+  if (!ov) {
+    ov = document.createElement('div');
+    ov.id = 'soBankOverlay';
+    ov.style.cssText = 'position:fixed;inset:0;z-index:96;background:rgba(0,0,0,.7);display:none;align-items:flex-end;justify-content:center';
+    ov.innerHTML =
+      '<div role="dialog" aria-label="Pattern bank" style="background:#09090b;border:1px solid #27272a;border-bottom:none;border-radius:20px 20px 0 0;width:100%;max-width:620px;max-height:92dvh;display:flex;flex-direction:column">' +
+        '<div style="display:flex;align-items:center;gap:8px;padding:14px 16px 8px">' +
+          '<div style="font-size:18px;font-weight:700;color:#fff;flex:1">Pattern Bank</div>' +
+          '<button id="soBankClose" style="' + SO_TT_BTN + '">Done</button></div>' +
+        '<div id="soBankBody" style="overflow-y:auto;padding:8px 16px 24px;-webkit-overflow-scrolling:touch"></div></div>';
+    document.body.appendChild(ov);
+    ov.querySelector('#soBankClose').onclick = () => { ov.style.display = 'none'; };
+    ov.addEventListener('click', e => { if (e.target === ov) ov.style.display = 'none'; });
+  }
+  ov.style.display = 'flex';
+  soBankRender();
+}
+function soBuildPatternBank() {
+  const menu = $('#soToolsMenu');
+  if (!menu || $('#soBankMenuBtn')) return;
+  const btn = document.createElement('button');
+  btn.id = 'soBankMenuBtn';
+  btn.textContent = 'Pattern Bank';
+  btn.style.cssText = 'height:48px;padding:0 16px;border-radius:14px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:14px;font-weight:700;box-shadow:0 4px 16px rgba(0,0,0,.5)';
+  btn.onclick = () => { menu.style.display = 'none'; soBankOpen(); };
+  menu.appendChild(btn);
+}
+SO.patternBank = {
+  factory: SO_FACTORY_PATTERNS, open: soBankOpen, apply: soBankApply,
+  audition: soBankAuditionPlay, auditionState: () => soBankAudition,
+};
+
+
 /* ================= Settings — dynamics, display, layout =================
    Kyle, Dec 26 2026: mobile-friendly dynamics (Off / 25 / 50 / 75 / 100%
    velocity, desktop too), a Settings specificity switch to the fine
@@ -12762,6 +12986,7 @@ soBuildTunerMetro();
 soBuildBeatShade();
 soBuildTrackModes();
 soBuildDragCopy();
+soBuildPatternBank();
 soBuildSettings();
 renderSampleList();
 soJamInit();
