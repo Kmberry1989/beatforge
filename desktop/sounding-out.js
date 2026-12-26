@@ -791,7 +791,7 @@ const _soRenderPiano = renderPiano;
 renderPiano = function () {
   _soRenderPiano();
   const sc = soScaleIntervals();
-  if (sc.length === 12 || !soSnap) return;
+  if (sc.length === 12 || (typeof soStayInKey !== 'undefined' ? soStayInKey === 'off' : !soSnap)) return;
   const pcs = soScalePcs();
   document.querySelectorAll('#pianoGrid > div').forEach(cell => {
     if (cell.dataset.note === undefined || cell.dataset.step === undefined) return;
@@ -1617,7 +1617,13 @@ function soLhIntervals() {
   return sc.length === 12 ? SO_SCALES['Pentatonic Major'] : sc;
 }
 function soLhNote(rawIdx) {
-  if (!soLittleHands) return rawIdx;
+  if (!soLittleHands) {
+    if (typeof soStayMapNote === 'function') {
+      const mapped = soStayMapNote(rawIdx);
+      return mapped === null ? -1 : mapped; // strict: blocked
+    }
+    return rawIdx;
+  }
   const ivs = soLhIntervals();
   let best = rawIdx, bd = 1e9;
   for (let o = -1; o <= 2; o++) for (const iv of ivs) {
@@ -1628,6 +1634,7 @@ function soLhNote(rawIdx) {
 }
 async function soLhPlay(rawIdx) {
   const note = soLhNote(rawIdx);
+  if (note < 0) return rawIdx;
   soLhLastNote = note;
   await initAudio();
   if (audioCtx) playSynthNote(currentPianoTrack, note, audioCtx.currentTime, 0.9, 2);
@@ -2816,6 +2823,7 @@ onMidi = function (e) {
 const _soLhPlay = soLhPlay;
 soLhPlay = async function (rawIdx) {
   const note = soLhNote(rawIdx);
+  if (note < 0) return rawIdx;
   const trackId = currentPianoTrack;
   if (soArp[trackId].on || soMagic.on) {
     await initAudio();
@@ -3305,6 +3313,819 @@ SO.autoLog = () => soAutoLog.slice();
 SO.autoNoteForStep = soAutoNoteForStep;
 SO.boards = () => soBoardsSerialize();
 SO.buildPedal = soBuildPedal;
+/* ================= 9. Play tab — borrowed from Sounding Things Out =================
+   Kyle's earlier prototype (github.com/Kmberry1989/sounding-things-out):
+   theremin pad (up = higher, sideways = louder, snap to scale), motion
+   instruments (tilt-to-play + camera-motion, pentatonic so it always
+   fits), five Learn lessons (pitch meter, clap timing, call & response,
+   harmony stacking, FX seasoning), and profiles (name/bio/photo there;
+   here a profile also carries your Sounding Out settings). Adapted to
+   the current key/scale/track system; arm-and-record left behind (no
+   audio-track recording here) in favour of write-to-roll for theremin. */
+let soPlayCleanup = [];
+function soPlayNoteName(midi) { return SO_NOTES12[((midi % 12) + 12) % 12] + (Math.floor(midi / 12) - 1); }
+function soBuildPlayTab() {
+  if ($('#tab-play')) return;
+  const nav = document.querySelector('.tab-btn');
+  if (!nav) return;
+  const btn = document.createElement('button');
+  btn.dataset.tab = 'play';
+  btn.className = 'tab-btn px-3 h-7 rounded-lg text-[13px] font-medium text-zinc-400 hover:text-zinc-200';
+  btn.textContent = 'Play';
+  const jamBtn = document.querySelector('[data-tab="jam"]');
+  jamBtn.parentNode.insertBefore(btn, jamBtn);
+  btn.onclick = () => {
+    $$('.tab-btn').forEach(x => x.classList.remove('active', 'bg-zinc-800', 'text-white'));
+    btn.classList.add('active', 'bg-zinc-800', 'text-white');
+    $$('.tab-panel').forEach(p => p.classList.add('hidden'));
+    $('#tab-play').classList.remove('hidden');
+    soActiveTab = 'play';
+    soRefreshToolbar();
+  };
+  const section = document.createElement('section');
+  section.id = 'tab-play';
+  section.className = 'tab-panel absolute inset-0 overflow-auto hidden';
+  section.innerHTML =
+    '<div class="p-3 sm:p-4 max-w-[1100px] mx-auto grid md:grid-cols-2 gap-4">' +
+      '<div class="p-4 rounded-2xl bg-zinc-950/70 border border-zinc-900">' +
+        '<div class="flex items-center gap-2 mb-2"><h3 class="font-semibold">Theremin</h3>' +
+        '<span id="soThNote" class="text-sm mono text-violet-300">–</span><div class="flex-1"></div>' +
+        '<label class="flex items-center gap-1 text-xs text-zinc-300 cursor-pointer"><input id="soThSnap" type="checkbox" checked class="accent-emerald-500"> Snap</label>' +
+        '<label class="flex items-center gap-1 text-xs text-zinc-300 cursor-pointer"><input id="soThWrite" type="checkbox" class="accent-emerald-500"> Write to roll</label></div>' +
+        '<div id="soThPad" class="relative rounded-xl border border-violet-900/60 overflow-hidden" style="height:220px;touch-action:none;background:linear-gradient(180deg,#2e1065,#09090b)">' +
+          '<div id="soThDot" class="absolute w-5 h-5 rounded-full bg-violet-300 shadow-lg shadow-violet-500/50 hidden" style="transform:translate(-50%,-50%)"></div>' +
+          '<div class="absolute bottom-2 w-full text-center text-[11px] text-zinc-400">up = higher · sideways = louder</div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="p-4 rounded-2xl bg-zinc-950/70 border border-zinc-900">' +
+        '<div class="flex items-center gap-2 mb-2"><h3 class="font-semibold">Motion</h3>' +
+        '<span id="soMotNote" class="text-sm mono text-emerald-300"></span></div>' +
+        '<p class="text-xs text-zinc-500 mb-3">Move and it plays notes that fit the key.</p>' +
+        '<div class="flex items-center gap-2 flex-wrap">' +
+          '<button id="soTiltBtn" class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium">Tilt mode</button>' +
+          '<button id="soCamBtn" class="h-8 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Camera mode</button>' +
+          '<button id="soMotStop" class="h-8 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs hidden">Stop</button>' +
+        '</div>' +
+        '<canvas id="soCamView" width="160" height="120" class="hidden mt-3 rounded-lg border border-zinc-800"></canvas>' +
+        '<p id="soMotState" class="text-xs text-zinc-500 mt-2"></p>' +
+      '</div>' +
+      '<div class="p-4 rounded-2xl bg-zinc-950/70 border border-zinc-900">' +
+        '<h3 class="font-semibold mb-2">Learn</h3>' +
+        '<div id="soLessonList" class="space-y-2"></div>' +
+        '<div id="soLessonDetail" class="hidden">' +
+          '<button id="soLessonBack" class="h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs mb-2">Back</button>' +
+          '<div id="soLessonBody"></div>' +
+        '</div>' +
+      '</div>' +
+      '<div class="p-4 rounded-2xl bg-zinc-950/70 border border-zinc-900">' +
+        '<h3 class="font-semibold mb-2">Profiles</h3>' +
+        '<div id="soProfileList" class="space-y-2 mb-3"></div>' +
+        '<div class="flex items-center gap-2 flex-wrap">' +
+          '<input id="soProfileName" type="text" placeholder="Name" class="h-8 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs w-32">' +
+          '<input id="soProfileBio" type="text" placeholder="Bio" class="h-8 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs flex-1 min-w-[120px]">' +
+          '<button id="soProfileSave" class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium">Save profile</button>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+  const main = document.querySelector('main');
+  main.appendChild(section);
+  soBuildTheremin();
+  soBuildMotion();
+  soRenderLessons();
+  soRenderProfiles();
+  $('#soLessonBack').onclick = () => {
+    soPlayCleanup.forEach(fn => { try { fn(); } catch (e) {} });
+    soPlayCleanup = [];
+    $('#soLessonList').classList.remove('hidden');
+    $('#soLessonDetail').classList.add('hidden');
+  };
+  $('#soProfileSave').onclick = soProfileSaveCurrent;
+}
+
+/* --- theremin (STO: sine + vibrato, snap to scale) --- */
+let soThNodes = null, soThLastWritten = null;
+function soThereminFreq(x, y, snap) {
+  const root = 60 + soKeyRoot;
+  let midi = root + 24 - y * 24;
+  if (snap) midi = soNearestScaleMidi(Math.round(midi));
+  return { midi, freq: 440 * Math.pow(2, (midi - 69) / 12), vol: 0.05 + x * 0.45 };
+}
+function soBuildTheremin() {
+  const pad = $('#soThPad'), dot = $('#soThDot');
+  if (!pad) return;
+  const pos = e => {
+    const r = pad.getBoundingClientRect();
+    return { x: soClamp((e.clientX - r.left) / r.width, 0, 1), y: soClamp((e.clientY - r.top) / r.height, 0, 1) };
+  };
+  const apply = p => {
+    const snap = $('#soThSnap').checked;
+    const { midi, freq, vol } = soThereminFreq(p.x, p.y, snap);
+    const t = audioCtx.currentTime;
+    soThNodes.o.frequency.setTargetAtTime(freq, t, 0.03);
+    soThNodes.g.gain.setTargetAtTime(vol, t, 0.05);
+    dot.style.left = (p.x * 100) + '%';
+    dot.style.top = (p.y * 100) + '%';
+    $('#soThNote').textContent = soPlayNoteName(Math.round(midi));
+    if ($('#soThWrite').checked && isPlaying) {
+      const note = soClamp(Math.round(midi) - 60, 0, NOTES - 1);
+      const step = currentStep;
+      const key = step + ':' + note;
+      if (soThLastWritten !== key) {
+        soThLastWritten = key;
+        if (!pianoPattern.some(n => n.step === step && n.note === note && n.track === currentPianoTrack)) {
+          pianoPattern.push({ step, note, vel: 0.9, track: currentPianoTrack, len: 1 });
+          drawPianoNotes();
+        }
+      }
+    }
+    return { midi, freq, vol };
+  };
+  pad.addEventListener('pointerdown', async e => {
+    e.preventDefault();
+    await initAudio();
+    if (audioCtx.state === 'suspended') await audioCtx.resume();
+    try { pad.setPointerCapture(e.pointerId); } catch (err) {}
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    const vib = audioCtx.createOscillator(), vg = audioCtx.createGain();
+    o.type = 'sine';
+    vib.frequency.value = 5.5;
+    const dest = tracks[currentPianoTrack] ? tracks[currentPianoTrack].input : masterGain;
+    o.connect(g); g.connect(dest);
+    vib.connect(vg); vg.connect(o.frequency);
+    const p = pos(e);
+    const { freq } = soThereminFreq(p.x, p.y, $('#soThSnap').checked);
+    o.frequency.value = freq;
+    vg.gain.value = freq * 0.006;
+    g.gain.value = 0;
+    o.start(); vib.start();
+    soThNodes = { o, g, vib };
+    dot.classList.remove('hidden');
+    apply(p);
+  });
+  pad.addEventListener('pointermove', e => { if (soThNodes) { e.preventDefault(); apply(pos(e)); } });
+  const end = () => {
+    if (!soThNodes) return;
+    const { o, g, vib } = soThNodes, t = audioCtx.currentTime;
+    g.gain.setTargetAtTime(0.0001, t, 0.08);
+    setTimeout(() => { try { o.stop(); vib.stop(); } catch (e) {} }, 400);
+    soThNodes = null; soThLastWritten = null;
+    dot.classList.add('hidden');
+    $('#soThNote').textContent = '–';
+  };
+  ['pointerup', 'pointerleave', 'pointercancel'].forEach(ev => pad.addEventListener(ev, end));
+}
+
+/* --- motion (STO: tilt gamma -> pentatonic, beta -> volume;
+       camera frame-diff -> pentatonic notes) --- */
+let soMotOsc = null, soMotCleanup = null;
+function soMotionNote(gamma, beta) {
+  const penta = SO_SCALES['Pentatonic Major'];
+  const idx = soClamp(Math.round((gamma + 45) / 90 * 7), 0, 7);
+  const midi = 60 + soKeyRoot + penta[idx % 5] + Math.floor(idx / 5) * 12;
+  const vol = soClamp(0.15 + Math.abs(beta || 0) / 90 * 0.5, 0, 0.6);
+  return { midi, vol };
+}
+function soMotTone(midi, vol) {
+  if (!audioCtx) return;
+  if (!soMotOsc) {
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = 'triangle';
+    const dest = tracks[currentPianoTrack] ? tracks[currentPianoTrack].input : masterGain;
+    o.connect(g); g.connect(dest); o.start();
+    soMotOsc = { o, g };
+  }
+  const t = audioCtx.currentTime;
+  soMotOsc.o.frequency.setTargetAtTime(440 * Math.pow(2, (midi - 69) / 12), t, 0.05);
+  soMotOsc.g.gain.setTargetAtTime(vol, t, 0.08);
+}
+function soMotQuiet() {
+  if (soMotOsc && audioCtx) soMotOsc.g.gain.setTargetAtTime(0.0001, audioCtx.currentTime, 0.1);
+}
+function soMotStopAll() {
+  if (soMotCleanup) { try { soMotCleanup(); } catch (e) {} soMotCleanup = null; }
+  soMotQuiet();
+  const stop = $('#soMotStop'); if (stop) stop.classList.add('hidden');
+  const note = $('#soMotNote'); if (note) note.textContent = '';
+  const cv = $('#soCamView'); if (cv) cv.classList.add('hidden');
+}
+function soBuildMotion() {
+  const state = msg => { const el = $('#soMotState'); if (el) el.textContent = msg; };
+  $('#soMotStop').onclick = () => { soMotStopAll(); state(''); };
+  $('#soTiltBtn').onclick = async () => {
+    await initAudio();
+    soMotStopAll();
+    try {
+      if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) {
+        const res = await DeviceOrientationEvent.requestPermission();
+        if (res !== 'granted') { state('Motion permission denied.'); return; }
+      }
+    } catch (e) { state('Motion permission denied.'); return; }
+    $('#soMotStop').classList.remove('hidden');
+    state('Tilt to play.');
+    const h = e => {
+      if (e.gamma == null) return;
+      const { midi, vol } = soMotionNote(e.gamma, e.beta);
+      soMotTone(midi, vol);
+      $('#soMotNote').textContent = soPlayNoteName(midi);
+    };
+    window.addEventListener('deviceorientation', h);
+    soMotCleanup = () => window.removeEventListener('deviceorientation', h);
+  };
+  $('#soCamBtn').onclick = async () => {
+    await initAudio();
+    soMotStopAll();
+    let stream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 320 } } });
+    } catch (e) { state('Camera unavailable.'); return; }
+    const cv = $('#soCamView');
+    cv.classList.remove('hidden');
+    $('#soMotStop').classList.remove('hidden');
+    state('Move to play.');
+    const v = document.createElement('video');
+    v.muted = true; v.playsInline = true; v.srcObject = stream;
+    await v.play();
+    const cx = cv.getContext('2d', { willReadFrequently: true });
+    cx.drawImage(v, 0, 0, 160, 120);
+    let prev = cx.getImageData(0, 0, 160, 120), last = 0;
+    const penta = SO_SCALES['Pentatonic Major'];
+    const iv = setInterval(() => {
+      cx.drawImage(v, 0, 0, 160, 120);
+      const cur = cx.getImageData(0, 0, 160, 120);
+      let diff = 0;
+      const a = prev.data, b = cur.data;
+      for (let i = 0; i < a.length; i += 16) diff += Math.abs(a[i] - b[i]);
+      diff /= (a.length / 16 * 255);
+      prev = cur;
+      if (diff > 0.06 && Date.now() - last > 320) {
+        last = Date.now();
+        const midi = 60 + soKeyRoot + penta[Math.floor(Math.random() * 5)] + 12;
+        const note = soClamp(midi - 60, 0, NOTES - 1);
+        playSynthNote(currentPianoTrack, note, audioCtx.currentTime, 0.85, 4);
+        $('#soMotNote').textContent = soPlayNoteName(midi);
+      }
+    }, 120);
+    soMotCleanup = () => { clearInterval(iv); stream.getTracks().forEach(t => t.stop()); };
+  };
+}
+/* --- Learn: STO's five lessons, adapted to current key/scale/bpm --- */
+const SO_LESSONS = [
+  { id: 'key', tag: 'HARMONY 101', title: 'Find the key together',
+    body: 'Before anyone plays a note, hum the home note together. If everyone can find this one note, you already sound like a band. The needle shows how close you are.',
+    build: el => soPitchMeter(el, 60 + soKeyRoot, 'Hum until the needle parks in the green. That note is home.') },
+  { id: 'count', tag: 'TIMING', title: 'The mighty 1-2-3-4',
+    body: 'Great bands breathe together. Tap the big button exactly on each click. 8 taps, then we score you (kindly).',
+    build: el => soClapGame(el) },
+  { id: 'call', tag: 'LISTENING', title: 'Call & response',
+    body: 'Music is conversation. The app sings a little 4-note phrase — you sing it back on the buttons. Wrong notes are just jazz.',
+    build: el => soCallResponse(el) },
+  { id: 'stack', tag: 'HARMONY 102', title: 'Stack a harmony',
+    body: 'One person holds the home note (the drone). You sing above it — aim for the sparkly notes: the 3rd or the 5th.',
+    build: el => soHarmonyStack(el) },
+  { id: 'fx', tag: 'PRODUCER BRAIN', title: 'Seasoning: FX',
+    body: 'Record 3 seconds of anything — your voice, a clap, a sneeze. Then drag the sliders and hear it turn into a record.',
+    build: el => soFxPlayground(el) },
+];
+function soRenderLessons() {
+  const list = $('#soLessonList');
+  if (!list) return;
+  list.innerHTML = '';
+  SO_LESSONS.forEach(ls => {
+    const d = document.createElement('button');
+    d.className = 'w-full text-left p-3 rounded-xl bg-zinc-900/60 border border-zinc-800 hover:border-zinc-700 transition';
+    d.innerHTML = '<div class="text-[10px] tracking-widest text-cyan-400 font-semibold">' + ls.tag + '</div>' +
+      '<div class="font-medium text-sm">' + ls.title + '</div>' +
+      '<div class="text-xs text-zinc-500">' + ls.body.split('.')[0] + '.</div>';
+    d.onclick = () => {
+      soPlayCleanup.forEach(fn => { try { fn(); } catch (e) {} });
+      soPlayCleanup = [];
+      list.classList.add('hidden');
+      $('#soLessonDetail').classList.remove('hidden');
+      const b = $('#soLessonBody');
+      b.innerHTML = '<div class="text-[10px] tracking-widest text-cyan-400 font-semibold">' + ls.tag + '</div>' +
+        '<h4 class="font-semibold">' + ls.title + '</h4><p class="text-xs text-zinc-400 mb-3">' + ls.body + '</p><div id="soLessonWidget"></div>';
+      ls.build($('#soLessonWidget'));
+    };
+    list.appendChild(d);
+  });
+}
+async function soMicAnalyser() {
+  await initAudio();
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  const src = audioCtx.createMediaStreamSource(stream);
+  const an = audioCtx.createAnalyser();
+  an.fftSize = 2048;
+  src.connect(an);
+  return { stream, an };
+}
+function soMeterHTML() {
+  return '<div class="relative h-12 rounded-xl bg-zinc-900 border border-zinc-800 overflow-hidden mb-2">' +
+    '<div class="so-meter-zone absolute top-0 bottom-0 bg-emerald-500/25" style="left:40%;width:20%"></div>' +
+    '<div class="so-meter-needle absolute top-0 bottom-0 w-0.5 bg-amber-400" style="left:50%"></div>' +
+    '<div class="so-meter-label absolute inset-0 grid place-items-center text-sm mono text-zinc-200">—</div></div>';
+}
+function soPitchMeter(el, targetMidi, hint) {
+  el.innerHTML = soMeterHTML() +
+    '<button class="so-pm-start h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium">Start mic</button>' +
+    '<p class="so-pm-hint text-xs text-zinc-500 mt-2">' + hint + '</p>';
+  el.querySelector('.so-pm-start').onclick = async e => {
+    e.target.classList.add('hidden');
+    let mic;
+    try { mic = await soMicAnalyser(); }
+    catch (err) { el.querySelector('.so-pm-hint').textContent = 'Mic unavailable.'; return; }
+    const buf = new Float32Array(mic.an.fftSize);
+    const iv = setInterval(() => {
+      mic.an.getFloatTimeDomainData(buf);
+      const f = soDetectPitch(buf, audioCtx.sampleRate);
+      const needle = el.querySelector('.so-meter-needle'), label = el.querySelector('.so-meter-label');
+      if (!f) { label.textContent = '…make a sound'; return; }
+      const midi = 69 + 12 * Math.log2(f / 440);
+      // nearest octave of the target
+      let ref = targetMidi;
+      while (ref < midi - 6) ref += 12;
+      while (ref > midi + 6) ref -= 12;
+      const cents = (midi - ref) * 100;
+      needle.style.left = soClamp(50 + cents * 0.7, 4, 96) + '%';
+      label.textContent = soPlayNoteName(Math.round(midi)) + ' — ' +
+        (Math.abs(cents) < 15 ? 'LOCKED IN' : cents > 0 ? Math.round(cents) + '¢ sharp' : Math.round(-cents) + '¢ flat');
+      el.querySelector('.so-pm-hint').textContent = Math.abs(cents) < 15 ? 'That is it — hold it. That is home.' : hint;
+    }, 90);
+    soPlayCleanup.push(() => { clearInterval(iv); mic.stream.getTracks().forEach(t => t.stop()); });
+  };
+}
+function soClapGame(el) {
+  el.innerHTML =
+    '<button class="so-cg-tap w-full h-24 rounded-2xl bg-zinc-900 border border-zinc-800 text-xl font-bold disabled:opacity-40" disabled>TAP</button>' +
+    '<div class="so-cg-score text-center text-sm mono my-2">press start</div>' +
+    '<button class="so-cg-start w-full h-8 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium">Start (8 clicks)</button>' +
+    '<p class="so-cg-feed text-xs text-zinc-500 mt-2"></p>';
+  el.querySelector('.so-cg-start').onclick = async e => {
+    await initAudio();
+    e.target.classList.add('hidden');
+    const tap = el.querySelector('.so-cg-tap');
+    tap.disabled = false;
+    const beat = 60 / bpm, t0 = audioCtx.currentTime + 0.15;
+    let n = 0; const hits = [];
+    const click = (time, accent) => {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.frequency.value = accent ? 1560 : 1040;
+      g.gain.setValueAtTime(0.25, time);
+      g.gain.exponentialRampToValueAtTime(0.001, time + 0.06);
+      o.connect(g); g.connect(masterGain);
+      o.start(time); o.stop(time + 0.08);
+    };
+    const iv = setInterval(() => {
+      if (n >= 8) {
+        clearInterval(iv);
+        tap.disabled = true;
+        const good = hits.filter(h => h < 0.09).length;
+        el.querySelector('.so-cg-score').textContent = good + '/8 locked in';
+        el.querySelector('.so-cg-feed').textContent = good >= 7 ? 'Certified pocket. The band fears you.'
+          : good >= 4 ? 'Solid. A couple drifted — breathe with the click.'
+          : 'The click is your friend. Feel it in your chest, not your brain.';
+        return;
+      }
+      click(audioCtx.currentTime + 0.02, n === 0);
+      n++;
+    }, beat * 1000);
+    soPlayCleanup.push(() => clearInterval(iv));
+    tap.onclick = () => {
+      const now = audioCtx.currentTime, ph = (now - t0) % beat, err = Math.min(ph, beat - ph);
+      hits.push(err);
+      el.querySelector('.so-cg-score').textContent = err < 0.09 ? 'nice' : err < 0.18 ? 'close' : 'drift';
+    };
+  };
+}
+function soCallResponse(el) {
+  const deg = [0, 4, 7, 12], names = ['1', '3', '5', '8'];
+  let phrase = [], guess = [], playing = false;
+  el.innerHTML =
+    '<div class="flex justify-center gap-2 mb-2">' +
+      deg.map((d, i) => '<button data-i="' + i + '" class="so-cr-btn w-14 h-14 rounded-xl bg-zinc-900 border border-zinc-800 text-lg font-bold">' + names[i] + '</button>').join('') +
+    '</div>' +
+    '<div class="flex gap-2"><button class="so-cr-play flex-1 h-8 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium">Hear the phrase</button>' +
+    '<button class="so-cr-new h-8 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">New phrase</button></div>' +
+    '<p class="so-cr-feed text-center text-sm mono mt-2"></p>';
+  const playNote = (midi, time) => {
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = 'triangle';
+    o.frequency.value = 440 * Math.pow(2, (midi - 69) / 12);
+    g.gain.setValueAtTime(0.4, time);
+    g.gain.exponentialRampToValueAtTime(0.001, time + 0.4);
+    o.connect(g); g.connect(masterGain);
+    o.start(time); o.stop(time + 0.45);
+  };
+  const newPhrase = () => { phrase = [0, 1, 2, 3].map(() => Math.floor(Math.random() * 4)); guess = []; el.querySelector('.so-cr-feed').textContent = ''; };
+  newPhrase();
+  el.querySelector('.so-cr-play').onclick = async () => {
+    if (playing) return;
+    playing = true;
+    await initAudio();
+    const root = 60 + soKeyRoot, t0 = audioCtx.currentTime + 0.1;
+    phrase.forEach((d, i) => playNote(root + deg[d], t0 + i * 0.45));
+    setTimeout(() => playing = false, phrase.length * 450 + 200);
+  };
+  el.querySelector('.so-cr-new').onclick = newPhrase;
+  el.querySelectorAll('.so-cr-btn').forEach(b => b.onclick = async () => {
+    await initAudio();
+    const i = +b.dataset.i;
+    playNote(60 + soKeyRoot + deg[i], audioCtx.currentTime);
+    guess.push(i);
+    b.classList.add('bg-emerald-700');
+    setTimeout(() => b.classList.remove('bg-emerald-700'), 150);
+    if (guess.length === phrase.length) {
+      const ok = guess.every((g, j) => g === phrase[j]);
+      el.querySelector('.so-cr-feed').textContent = ok ? 'Nailed it.' : 'Close — hear the phrase and try again.';
+      guess = [];
+    }
+  });
+  el._soPhrase = () => phrase.slice();
+}
+function soHarmonyStack(el) {
+  el.innerHTML =
+    '<button class="so-hs-drone w-full h-8 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium mb-2">Hold the home note (drone)</button>' +
+    soMeterHTML() +
+    '<button class="so-hs-mic hidden h-8 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Sing over it</button>' +
+    '<p class="so-hs-hint text-xs text-zinc-500 mt-2">One friend holds the drone. You aim for the sparkly notes.</p>';
+  let drone = null;
+  const stopDrone = () => { if (drone) { drone.forEach(o => { try { o.stop(); } catch (e) {} }); drone = null; } };
+  el.querySelector('.so-hs-drone').onclick = async e => {
+    await initAudio();
+    if (drone) { stopDrone(); e.target.textContent = 'Hold the home note (drone)'; return; }
+    const r = 440 * Math.pow(2, (48 + soKeyRoot - 69) / 12);
+    drone = [-4, 4].map(dt => {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+      o.type = 'sawtooth'; o.frequency.value = r; o.detune.value = dt; g.gain.value = 0.05;
+      o.connect(g); g.connect(masterGain); o.start();
+      return o;
+    });
+    e.target.textContent = 'Stop drone';
+    el.querySelector('.so-hs-mic').classList.remove('hidden');
+  };
+  soPlayCleanup.push(stopDrone);
+  el.querySelector('.so-hs-mic').onclick = async e => {
+    e.target.classList.add('hidden');
+    let mic;
+    try { mic = await soMicAnalyser(); }
+    catch (err) { el.querySelector('.so-hs-hint').textContent = 'Mic unavailable.'; return; }
+    const buf = new Float32Array(mic.an.fftSize);
+    const iv = setInterval(() => {
+      mic.an.getFloatTimeDomainData(buf);
+      const f = soDetectPitch(buf, audioCtx.sampleRate);
+      if (!f) return;
+      const midi = 69 + 12 * Math.log2(f / 440);
+      const st = ((Math.round(midi) - soKeyRoot) % 12 + 12) % 12;
+      el.querySelector('.so-meter-label').textContent = soPlayNoteName(Math.round(midi));
+      el.querySelector('.so-meter-needle').style.left = (8 + st / 12 * 84) + '%';
+      const zone = el.querySelector('.so-meter-zone');
+      zone.style.left = (8 + 4 / 12 * 84 - 8) + '%'; zone.style.width = '16%';
+      const targets = { 0: 'home (octave up)', 4: 'the 3rd', 7: 'the 5th' };
+      el.querySelector('.so-hs-hint').textContent = targets[st]
+        ? 'That is ' + targets[st] + ' — hold it.'
+        : 'Slide around… the sparkly notes are the 3rd and the 5th.';
+    }, 100);
+    soPlayCleanup.push(() => { clearInterval(iv); mic.stream.getTracks().forEach(t => t.stop()); });
+  };
+}
+function soFxPlayground(el) {
+  el.innerHTML =
+    '<button class="so-fx-rec w-full h-16 rounded-2xl bg-zinc-900 border border-zinc-800 font-bold">HOLD 3s</button>' +
+    '<div class="mt-2 space-y-1">' +
+      '<label class="flex items-center gap-2 text-[11px] text-zinc-400">Auto-tune <input data-fx="tune" type="range" min="0" max="1" step="0.01" value="0.5" class="knob flex-1"></label>' +
+      '<label class="flex items-center gap-2 text-[11px] text-zinc-400">Echo <input data-fx="echo" type="range" min="0" max="1" step="0.01" value="0.3" class="knob flex-1"></label>' +
+      '<label class="flex items-center gap-2 text-[11px] text-zinc-400">Reverb <input data-fx="verb" type="range" min="0" max="1" step="0.01" value="0.4" class="knob flex-1"></label>' +
+    '</div>' +
+    '<button class="so-fx-play hidden w-full h-8 mt-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium">Hear it seasoned</button>' +
+    '<p class="so-fx-state text-xs text-zinc-500 mt-1"></p>';
+  let buf = null;
+  el.querySelector('.so-fx-rec').addEventListener('pointerdown', async e => {
+    e.preventDefault();
+    await initAudio();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mr = new MediaRecorder(stream), chunks = [];
+      mr.ondataavailable = x => { if (x.data.size) chunks.push(x.data); };
+      mr.onstop = async () => {
+        stream.getTracks().forEach(t => t.stop());
+        const ab = await new Blob(chunks).arrayBuffer();
+        buf = await audioCtx.decodeAudioData(ab);
+        el.querySelector('.so-fx-play').classList.remove('hidden');
+        el.querySelector('.so-fx-state').textContent = 'Got it.';
+      };
+      mr.start();
+      setTimeout(() => { if (mr.state !== 'inactive') mr.stop(); }, 3000);
+    } catch (err) { el.querySelector('.so-fx-state').textContent = 'Mic unavailable.'; }
+  });
+  el.querySelector('.so-fx-play').onclick = async () => {
+    if (!buf) return;
+    await initAudio();
+    const val = id => +el.querySelector('[data-fx="' + id + '"]').value;
+    let playBuf = buf;
+    if (val('tune') > 0.05 && typeof soHardTuneBuffer === 'function') {
+      try { playBuf = await soHardTuneBuffer(buf); } catch (e) {}
+    }
+    const sr = 44100;
+    const oc = new OfflineAudioContext(2, Math.ceil(sr * (playBuf.duration + 1)), sr);
+    const src = oc.createBufferSource(); src.buffer = playBuf;
+    const dry = oc.createGain(); dry.gain.value = 0.9;
+    src.connect(dry); dry.connect(oc.destination);
+    const delay = oc.createDelay(2); delay.delayTime.value = 60 / bpm * 0.75;
+    const fb = oc.createGain(); fb.gain.value = 0.35;
+    const echoG = oc.createGain(); echoG.gain.value = val('echo') * 0.7;
+    src.connect(delay); delay.connect(fb); fb.connect(delay); delay.connect(echoG); echoG.connect(oc.destination);
+    const conv = oc.createConvolver(); conv.buffer = soImpulse(oc, 1.8, 2.2);
+    const verbG = oc.createGain(); verbG.gain.value = val('verb') * 0.8;
+    src.connect(conv); conv.connect(verbG); verbG.connect(oc.destination);
+    src.start();
+    const out = await oc.startRendering();
+    const s = audioCtx.createBufferSource(); s.buffer = out; s.connect(masterGain); s.start();
+  };
+}
+
+/* --- Profiles: STO name/bio/photo, plus a settings snapshot --- */
+let soProfiles = [];
+try { soProfiles = JSON.parse(localStorage.getItem('so-profiles') || '[]'); } catch (e) { soProfiles = []; }
+let soActiveProfile = null;
+try { soActiveProfile = localStorage.getItem('so-profile-active'); } catch (e) {}
+function soProfilesPersist() {
+  try {
+    localStorage.setItem('so-profiles', JSON.stringify(soProfiles));
+    if (soActiveProfile) localStorage.setItem('so-profile-active', soActiveProfile);
+    else localStorage.removeItem('so-profile-active');
+  } catch (e) {}
+}
+function soSettingsSnapshot() {
+  return {
+    bpm, key: soKeyRoot, scale: $('#scale') ? $('#scale').value : 'Chromatic',
+    voices: Object.assign({}, soTrackVoices),
+    bend: soBendSerialize(),
+    play: soPlaySerialize(),
+    boards: soBoardsSerialize(),
+    stayInKey: typeof soStayInKey !== 'undefined' ? soStayInKey : 'snap',
+  };
+}
+function soSettingsApply(s) {
+  if (!s) return;
+  if (typeof s.bpm === 'number') { bpm = s.bpm; const b = $('#bpm'); if (b) b.value = bpm; }
+  if (typeof s.key === 'number') { soKeyRoot = s.key; const k = $('#soKey'); if (k) k.value = String(s.key); }
+  if (s.scale && SO_SCALES[s.scale]) { const sc = $('#scale'); if (sc) sc.value = s.scale; }
+  if (s.voices) { for (const id of SO_SYNTH_IDS) if (SO_VOICE_BY_ID[s.voices[id]]) soTrackVoices[id] = s.voices[id]; soPersistVoices(); const v = $('#soVoice'); if (v) v.value = soTrackVoices[currentPianoTrack]; }
+  if (s.bend) soBendLoad(s.bend);
+  if (s.play) soPlayLoad(s.play);
+  if (s.boards) soBoardsLoad(s.boards);
+  if (s.stayInKey && typeof soSetStayInKey === 'function') soSetStayInKey(s.stayInKey);
+  renderPiano(); renderChordBar();
+}
+function soInitialAvatar(name) {
+  const c = document.createElement('canvas'); c.width = c.height = 64;
+  const x = c.getContext('2d');
+  const h = [...(name || '?')].reduce((a, ch) => a + ch.charCodeAt(0), 0);
+  x.fillStyle = 'hsl(' + (h % 360) + ',60%,38%)'; x.fillRect(0, 0, 64, 64);
+  x.fillStyle = '#fff'; x.font = 'bold 28px sans-serif'; x.textAlign = 'center'; x.textBaseline = 'middle';
+  x.fillText(((name || '?').trim()[0] || '?').toUpperCase(), 32, 34);
+  return c.toDataURL();
+}
+function soRenderProfiles() {
+  const list = $('#soProfileList');
+  if (!list) return;
+  if (!soProfiles.length) {
+    list.innerHTML = '<p class="text-xs text-zinc-500">No profiles yet. Save one from your current settings.</p>';
+    return;
+  }
+  list.innerHTML = '';
+  soProfiles.forEach(p => {
+    const row = document.createElement('div');
+    row.className = 'flex items-center gap-2 p-2 rounded-xl border ' +
+      (p.id === soActiveProfile ? 'border-emerald-700 bg-emerald-950/30' : 'border-zinc-800 bg-zinc-900/60');
+    row.innerHTML =
+      '<img alt="" class="w-9 h-9 rounded-full shrink-0" src="' + (p.photo || soInitialAvatar(p.name)) + '">' +
+      '<div class="flex-1 min-w-0"><div class="text-sm font-medium truncate">' + soEsc(p.name) + '</div>' +
+      '<div class="text-[11px] text-zinc-500 truncate">' + soEsc(p.bio || '') + '</div></div>' +
+      '<button data-act="use" class="h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">' + (p.id === soActiveProfile ? 'Active' : 'Use') + '</button>' +
+      '<button data-act="update" title="Update from current settings" class="h-7 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Save</button>' +
+      '<button data-act="delete" title="Delete" class="h-7 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">×</button>';
+    row.querySelector('[data-act="use"]').onclick = () => soProfileUse(p.id);
+    row.querySelector('[data-act="update"]').onclick = () => {
+      p.settings = soSettingsSnapshot();
+      soProfilesPersist();
+      toast('Profile updated');
+    };
+    row.querySelector('[data-act="delete"]').onclick = () => {
+      soProfiles = soProfiles.filter(x => x.id !== p.id);
+      if (soActiveProfile === p.id) soActiveProfile = null;
+      soProfilesPersist();
+      soRenderProfiles();
+    };
+    list.appendChild(row);
+  });
+}
+function soProfileSaveCurrent() {
+  const name = ($('#soProfileName').value || '').trim();
+  if (!name) { toast('Name first'); return; }
+  const bio = ($('#soProfileBio').value || '').trim();
+  const existing = soProfiles.find(p => p.name.toLowerCase() === name.toLowerCase());
+  if (existing) {
+    existing.bio = bio;
+    existing.settings = soSettingsSnapshot();
+    soActiveProfile = existing.id;
+  } else {
+    const p = { id: soUid(), name, bio, photo: '', settings: soSettingsSnapshot() };
+    soProfiles.push(p);
+    soActiveProfile = p.id;
+  }
+  soProfilesPersist();
+  soRenderProfiles();
+  toast('Profile saved');
+}
+function soProfileUse(id) {
+  const p = soProfiles.find(x => x.id === id);
+  if (!p) return;
+  soActiveProfile = id;
+  soSettingsApply(p.settings);
+  if (typeof SOJ !== 'undefined' && SOJ.me) { SOJ.me.name = p.name; soJamSaveMe(); }
+  soProfilesPersist();
+  soRenderProfiles();
+  toast('Profile: ' + p.name);
+}
+SO.profiles = () => JSON.parse(JSON.stringify(soProfiles));
+SO.profileUse = soProfileUse;
+SO.thereminFreq = soThereminFreq;
+SO.motionNote = soMotionNote;
+/* ================= 10. Stay in key + live auto tune =================
+   Stay-in-key modes: Off / Snap (nearest scale tone) / Guide (out-of-key
+   dimmed, playing allowed) / Strict (forced in-key; out-of-key placement
+   prevented). Little Hands keeps its own always-in-key rule while on.
+   Live auto tune: mic -> bf-autotune worklet (modulated-delay shifter)
+   steered by pitch detection toward the nearest scale tone. */
+let soStayInKey = 'snap';
+try { soStayInKey = localStorage.getItem('so-stay-in-key') || 'snap'; } catch (e) {}
+if (!['off', 'snap', 'guide', 'strict'].includes(soStayInKey)) soStayInKey = 'snap';
+function soSetStayInKey(mode) {
+  if (!['off', 'snap', 'guide', 'strict'].includes(mode)) return;
+  soStayInKey = mode;
+  soSnap = mode === 'snap' || mode === 'strict';
+  try { localStorage.setItem('so-stay-in-key', mode); } catch (e) {}
+  const sel = $('#soStayInKey');
+  if (sel) sel.value = mode;
+  const snapBox = $('#soSnap');
+  if (snapBox) snapBox.checked = soSnap;
+  renderPiano();
+}
+function soStayMapNote(noteIdx) {
+  // Returns the note to play/place, or null when Strict blocks it.
+  if (soStayInKey === 'strict') {
+    const pcs = soScalePcs();
+    if (soScaleIntervals().length !== 12 && !pcs.includes(((60 + noteIdx) % 12 + 12) % 12)) return null;
+    return noteIdx;
+  }
+  if (soStayInKey === 'snap') return soNearestScaleNote(noteIdx);
+  return noteIdx; // off / guide: as played
+}
+function soBuildStayInKey() {
+  const snapBox = $('#soSnap');
+  if (!snapBox || $('#soStayInKey')) return;
+  const sel = document.createElement('select');
+  sel.id = 'soStayInKey';
+  sel.className = 'h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs';
+  sel.title = 'Stay in key';
+  sel.innerHTML =
+    '<option value="off">Key: Off</option><option value="snap">Key: Snap</option>' +
+    '<option value="guide">Key: Guide</option><option value="strict">Key: Strict</option>';
+  sel.value = soStayInKey;
+  sel.onchange = () => soSetStayInKey(sel.value);
+  snapBox.closest('label').after(sel);
+  snapBox.onchange = () => soSetStayInKey(snapBox.checked ? 'snap' : 'off');
+  soSnap = soStayInKey === 'snap' || soStayInKey === 'strict';
+  snapBox.checked = soSnap;
+}
+/* Strict blocks out-of-key placement; Guide/Off place as clicked. */
+const _soToggleNoteStay = toggleNote;
+toggleNote = function (step, note) {
+  if (soStayInKey === 'strict' && !soMagic.on) {
+    if (soStayMapNote(note) === null) { toast('Out of key'); return; }
+  }
+  _soToggleNoteStay(step, note);
+};
+/* MIDI live input mapping per mode (record path already snaps via soSnap). */
+const _soOnMidiStay = onMidi;
+onMidi = function (e) {
+  const [st, note, vel] = e.data;
+  if ((st & 0xf0) === 0x90 && vel > 0 && !soMagic.on && !soArp[currentPianoTrack].on) {
+    const mapped = soStayMapNote(soClamp(note - 60, 0, NOTES - 1));
+    if (mapped === null) return; // strict: out-of-key key makes no sound
+    if (mapped !== note - 60) {
+      initAudio();
+      if (audioCtx) playSynthNote(currentPianoTrack, mapped, audioCtx.currentTime, vel / 127, 1);
+      if (soRecMidi && isPlaying) _soOnMidiStay(e);
+      return;
+    }
+  }
+  _soOnMidiStay(e);
+};
+
+/* --- live auto tune --- */
+let soTune = { amount: 0.8, speed: 0.7 }; // speed 0 slow glide .. 1 hard snap
+try { Object.assign(soTune, JSON.parse(localStorage.getItem('so-autotune') || '{}')); } catch (e) {}
+let soTuneLive = null;
+function soTuneCorrectionCents(freq) {
+  if (!freq) return 0;
+  const midi = 69 + 12 * Math.log2(freq / 440);
+  const target = soNearestScaleMidi(Math.round(midi));
+  return soClamp((target - midi) * 100, -100, 100);
+}
+function soBuildAutoTune() {
+  const grid = document.querySelector('#tab-play .grid');
+  if (!grid || $('#soAutoTuneCard')) return;
+  const card = document.createElement('div');
+  card.id = 'soAutoTuneCard';
+  card.className = 'p-4 rounded-2xl bg-zinc-950/70 border border-zinc-900';
+  card.innerHTML =
+    '<div class="flex items-center gap-2 mb-2"><h3 class="font-semibold">Auto tune</h3>' +
+    '<span id="soTuneNote" class="text-sm mono text-cyan-300"></span><div class="flex-1"></div>' +
+    '<button id="soTuneBtn" aria-pressed="false" class="h-8 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-medium">Mic on</button></div>' +
+    '<label class="flex items-center gap-2 text-[11px] text-zinc-400">Amount <input id="soTuneAmount" type="range" min="0" max="100" value="' + Math.round(soTune.amount * 100) + '" class="knob flex-1"></label>' +
+    '<label class="flex items-center gap-2 text-[11px] text-zinc-400 mt-1">Speed <input id="soTuneSpeed" type="range" min="0" max="100" value="' + Math.round(soTune.speed * 100) + '" class="knob flex-1"></label>' +
+    '<p id="soTuneState" class="text-xs text-zinc-500 mt-2"></p>';
+  grid.appendChild(card);
+  const persist = () => { try { localStorage.setItem('so-autotune', JSON.stringify(soTune)); } catch (e) {} };
+  $('#soTuneAmount').oninput = e => {
+    soTune.amount = +e.target.value / 100;
+    persist();
+    if (soTuneLive) soTuneLive.node.parameters.get('amount').setTargetAtTime(soTune.amount, audioCtx.currentTime, 0.03);
+  };
+  $('#soTuneSpeed').oninput = e => { soTune.speed = +e.target.value / 100; persist(); };
+  $('#soTuneBtn').onclick = () => soTuneLive ? soTuneStop() : soTuneStart();
+}
+async function soTuneStart() {
+  const state = msg => { const el = $('#soTuneState'); if (el) el.textContent = msg; };
+  await initAudio();
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  } catch (e) { state('Mic unavailable.'); return; }
+  let node;
+  try {
+    node = new AudioWorkletNode(audioCtx, 'bf-autotune');
+  } catch (e) {
+    stream.getTracks().forEach(t => t.stop());
+    state('Auto tune unavailable in this browser.');
+    return;
+  }
+  const src = audioCtx.createMediaStreamSource(stream);
+  const an = audioCtx.createAnalyser(); an.fftSize = 2048;
+  const out = audioCtx.createGain(); out.gain.value = 0.9;
+  src.connect(an);
+  src.connect(node);
+  node.connect(out);
+  out.connect(tracks[currentPianoTrack] ? tracks[currentPianoTrack].input : masterGain);
+  node.parameters.get('amount').value = soTune.amount;
+  const buf = new Float32Array(2048);
+  const timer = setInterval(() => {
+    an.getFloatTimeDomainData(buf);
+    const f = soDetectPitch(buf, audioCtx.sampleRate);
+    const centsParam = node.parameters.get('cents');
+    const tc = 0.005 + (1 - soTune.speed) * 0.25; // hard snap .. slow glide
+    if (!f) {
+      centsParam.setTargetAtTime(0, audioCtx.currentTime, 0.08);
+      const n = $('#soTuneNote'); if (n) n.textContent = '';
+      return;
+    }
+    const cents = soTuneCorrectionCents(f);
+    centsParam.setTargetAtTime(cents, audioCtx.currentTime, tc);
+    const midi = 69 + 12 * Math.log2(f / 440);
+    const n = $('#soTuneNote');
+    if (n) n.textContent = soPlayNoteName(Math.round(midi)) + ' ' + (cents >= 0 ? '+' : '') + Math.round(cents) + '¢';
+    soTuneLive.lastCents = cents;
+    soTuneLive.lastFreq = f;
+  }, 50);
+  soTuneLive = { stream, node, timer, lastCents: 0, lastFreq: 0 };
+  const btn = $('#soTuneBtn');
+  btn.textContent = 'Mic off';
+  btn.setAttribute('aria-pressed', 'true');
+  btn.classList.add('bg-emerald-600', 'text-white');
+  const latMs = Math.round(((audioCtx.outputLatency || 0) + (audioCtx.baseLatency || 0)) * 1000);
+  state('Live. Output latency ~' + latMs + ' ms + pitch window.');
+}
+function soTuneStop() {
+  if (!soTuneLive) return;
+  clearInterval(soTuneLive.timer);
+  soTuneLive.stream.getTracks().forEach(t => t.stop());
+  try { soTuneLive.node.disconnect(); } catch (e) {}
+  soTuneLive = null;
+  const btn = $('#soTuneBtn');
+  if (btn) {
+    btn.textContent = 'Mic on';
+    btn.setAttribute('aria-pressed', 'false');
+    btn.classList.remove('bg-emerald-600', 'text-white');
+  }
+  const n = $('#soTuneNote'); if (n) n.textContent = '';
+  const s = $('#soTuneState'); if (s) s.textContent = '';
+}
+SO.stayInKey = () => soStayInKey;
+SO.setStayInKey = soSetStayInKey;
+SO.stayMapNote = soStayMapNote;
+SO.tuneCorrectionCents = soTuneCorrectionCents;
+SO.tuneLive = () => soTuneLive ? { lastCents: soTuneLive.lastCents, lastFreq: soTuneLive.lastFreq } : null;
 /* ================= Init ================= */
 soBuildSamplePanel();
 soBuildPianoControls();
@@ -3312,6 +4133,9 @@ soBuildVoicePicker();
 soBuildTools();
 soBuildPlayPanel();
 soBuildPedalboard();
+soBuildPlayTab();
+soBuildStayInKey();
+soBuildAutoTune();
 soBuildLittleHands();
 soBuildTapTempo();
 soBuildScope();
