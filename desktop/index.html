@@ -2,7 +2,7 @@
 <html lang="en" class="dark">
 <head>
 <meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <title>Sounding Out — Studio</title>
 <meta name="theme-color" content="#050507">
 <link rel="manifest" href="manifest.webmanifest">
@@ -75,9 +75,53 @@
   .sec-block.sec-on { border-color: currentColor; box-shadow: 0 0 14px -2px currentColor; }
   @media (max-width: 640px) { .sec-layers { display: none; } .sec-block { padding: 6px 8px; } }
   .so-chip { scrollbar-width: thin; }
+
+  /* App feel: no browser text highlighting, long-press magnifier/callout,
+     tap flash, or overscroll bounce. Text fields stay editable/selectable. */
+  html, body { overscroll-behavior: none; }
+  body { touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+  body, body *:not(input):not(textarea):not(select):not([contenteditable="true"]) {
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+  }
+  input[type="text"], input[type="search"], input[type="number"], input[type="email"],
+  input[type="url"], input[type="tel"], input[type="password"], input:not([type]),
+  textarea, [contenteditable="true"] {
+    -webkit-user-select: text; user-select: text; -webkit-touch-callout: default;
+  }
+  input[type="range"], input[type="checkbox"], input[type="radio"], button, select, label {
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+    touch-action: manipulation;
+  }
+  img, canvas, svg { -webkit-user-drag: none; }
+  main, section { overscroll-behavior: contain; }
 </style>
+<script>
+/* App feel guards: no long-press menu/magnifier, page pinch zoom, or
+   browser drags outside editable fields. In-app pinch (pointer events on
+   piano/sequencer surfaces) is unaffected. */
+(function () {
+  var editable = function (t) {
+    return t && t.closest && t.closest('input, textarea, select, [contenteditable="true"]');
+  };
+  document.addEventListener('contextmenu', function (e) {
+    if (!editable(e.target)) e.preventDefault();
+  });
+  document.addEventListener('selectstart', function (e) {
+    if (!editable(e.target)) e.preventDefault();
+  });
+  document.addEventListener('dragstart', function (e) {
+    if (!editable(e.target)) e.preventDefault();
+  });
+  ['gesturestart', 'gesturechange', 'gestureend'].forEach(function (type) {
+    document.addEventListener(type, function (e) { e.preventDefault(); }, { passive: false });
+  });
+  document.addEventListener('dblclick', function (e) {
+    if (!editable(e.target)) e.preventDefault();
+  }, { passive: false });
+})();
+</script>
 </head>
-<body class="bg-[#050507] text-zinc-200 antialiased selection:bg-cyan-500/30 selection:text-cyan-200">
+<body class="bg-[#050507] text-zinc-200 antialiased">
 <div id="app" class="min-h-screen flex flex-col">
   <header class="sticky top-0 z-40 border-b border-zinc-800/80 bg-black/70 backdrop-blur-xl">
     <div class="flex items-center gap-3 px-3 sm:px-4 h-[56px]">

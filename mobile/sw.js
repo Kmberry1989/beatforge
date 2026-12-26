@@ -1,4 +1,4 @@
-const CACHE = 'beatforge-mobile-v2';
+const CACHE = 'beatforge-mobile-v3';
 const ASSETS = ['./', './vendor/qrcode.min.js'];
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE).then(cache => cache.addAll(ASSETS)));
