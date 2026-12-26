@@ -1614,6 +1614,7 @@ function soLoadSharedHash() {
    keys; the same hold re-locks. Mode state syncs in Jam like sections. */
 let soLittleHands = true;
 let soLhLastNote = null;
+let soLhLastRaw = -1, soLhLastAt = 0;
 function soLhIntervals() {
   const sc = soScaleIntervals();
   // Chromatic has wrong notes by definition — little hands falls back to
@@ -1637,12 +1638,20 @@ function soLhNote(rawIdx) {
   return soClamp(best, 0, NOTES - 1);
 }
 async function soLhPlay(rawIdx) {
-  const note = soLhNote(rawIdx);
+  /* Black keys play their exact pitch. Little Hands snapping remapped
+     them to neighbouring white notes, so black notes never sounded
+     and the keys felt dead (Kyle, Dec 26). White keys keep the
+     in-key snap; a black key is a deliberate tap. */
+  const nowMs = performance.now();
+  if (soLhLastRaw === rawIdx && nowMs - soLhLastAt < 70) return rawIdx;
+  soLhLastRaw = rawIdx; soLhLastAt = nowMs;
+  const isBlack = [1, 3, 6, 8, 10].includes(((rawIdx % 12) + 12) % 12);
+  const note = isBlack ? rawIdx : soLhNote(rawIdx);
   if (note < 0) return rawIdx;
   soLhLastNote = note;
   await initAudio();
   if (audioCtx) playSynthNote(currentPianoTrack, note, audioCtx.currentTime, soDynVel(0.9), 2);
-  const el = document.querySelector('#soLhKeys [data-note="' + note + '"]');
+  const el = document.querySelector('#soLhKeys [data-note="' + rawIdx + '"]');
   if (el) { el.classList.add('so-lh-hit'); setTimeout(() => el.classList.remove('so-lh-hit'), 180); }
   return note;
 }
@@ -1672,7 +1681,7 @@ function soRenderLhKeys() {
     k.style.left = (i * wPct) + '%'; k.style.width = wPct + '%';
     k.setAttribute('aria-label', SO_NOTES12[n % 12] + (4 + Math.floor(n / 12)));
     k.innerHTML = '<span>' + SO_NOTES12[n % 12] + '</span>';
-    k.addEventListener('pointerdown', e => { e.preventDefault(); soLhPlay(n); });
+    soLhBindKey(k, n);
     wrap.appendChild(k);
   });
   blacks.forEach(n => {
@@ -1683,8 +1692,21 @@ function soRenderLhKeys() {
     k.style.left = 'calc(' + (wi * wPct) + '% - ' + (wPct * 0.32) + '%)';
     k.style.width = (wPct * 0.64) + '%';
     k.setAttribute('aria-label', SO_NOTES12[n % 12] + (4 + Math.floor(n / 12)));
-    k.addEventListener('pointerdown', e => { e.preventDefault(); soLhPlay(n); });
+    soLhBindKey(k, n);
     wrap.appendChild(k);
+  });
+}
+function soLhBindKey(k, n) {
+  k.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    /* Release implicit touch capture so sliding across keys fires
+       pointerenter on neighbours (glissando); each pointer is
+       independent, so black+white multi-touch works. */
+    try { k.releasePointerCapture(e.pointerId); } catch (err) {}
+    soLhPlay(n);
+  });
+  k.addEventListener('pointerenter', e => {
+    if (e.buttons > 0) soLhPlay(n);
   });
 }
 function soBuildLittleHands() {
