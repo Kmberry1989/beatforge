@@ -12680,6 +12680,330 @@ SO.patternBank = {
 };
 
 
+/* ================= 26. Accounts, profiles, groups =================
+   Google sign-in (links the anonymous Jam account so sessions keep
+   their owner), profiles, bands/groups with invites + roles, and
+   project sharing. Signed-out/local mode keeps working fully.
+   Data: Firestore so_profiles / so_groups / so_shared_projects.
+   Rules are PROPOSED in firestore.rules.proposed — not deployed.
+   A local backend mirrors the same CRUD when Firebase is offline,
+   so the UI is fully usable and testable without an account. */
+let soAcct = { user: null, profile: null, groups: [], shared: [] };
+const soAcctLocal = {
+  read() { try { return JSON.parse(localStorage.getItem('so-acct-local') || '{"profiles":{},"groups":{},"shared":{}}'); }
+    catch (e) { return { profiles: {}, groups: {}, shared: {} }; } },
+  write(d) { try { localStorage.setItem('so-acct-local', JSON.stringify(d)); } catch (e) {} },
+};
+function soAcctBackend() {
+  return (typeof SOJ !== 'undefined' && SOJ.fb && SOJ.fb.db) ? 'firestore' : 'local';
+}
+async function soAcctGet(coll, id) {
+  if (soAcctBackend() === 'firestore') {
+    const d = await SOJ.fb.db.collection(coll).doc(id).get();
+    return d.exists ? Object.assign({ id: d.id }, d.data()) : null;
+  }
+  const d = soAcctLocal.read();
+  const row = (d[coll] || {})[id];
+  return row ? Object.assign({ id }, row) : null;
+}
+async function soAcctSet(coll, id, data) {
+  if (soAcctBackend() === 'firestore') {
+    await SOJ.fb.db.collection(coll).doc(id).set(data, { merge: true });
+    return;
+  }
+  const d = soAcctLocal.read();
+  d[coll] = d[coll] || {};
+  d[coll][id] = Object.assign({}, d[coll][id] || {}, data);
+  soAcctLocal.write(d);
+}
+async function soAcctList(coll) {
+  if (soAcctBackend() === 'firestore') {
+    const qs = await SOJ.fb.db.collection(coll).limit(50).get();
+    const out = [];
+    qs.forEach(d => out.push(Object.assign({ id: d.id }, d.data())));
+    return out;
+  }
+  const d = soAcctLocal.read();
+  return Object.entries(d[coll] || {}).map(([id, row]) => Object.assign({ id }, row));
+}
+function soAcctUid() {
+  if (soAcct.user) return soAcct.user.uid;
+  return (typeof SOJ !== 'undefined' && SOJ.me.uid) || 'local';
+}
+async function soAcctSignInGoogle() {
+  if (typeof firebase === 'undefined' || !firebase.auth) {
+    toast('Firebase not loaded yet - check connection');
+    return false;
+  }
+  const provider = new firebase.auth.GoogleAuthProvider();
+  try {
+    const cur = firebase.auth().currentUser;
+    let result;
+    if (cur && cur.isAnonymous) {
+      /* link so Jam sessions keep their owner uid */
+      try { result = await cur.linkWithPopup(provider); }
+      catch (e) {
+        if (e.code === 'auth/credential-already-in-use') result = await firebase.auth().signInWithPopup(provider);
+        else throw e;
+      }
+    } else {
+      result = await firebase.auth().signInWithPopup(provider);
+    }
+    soAcct.user = result.user;
+    SOJ.me.uid = result.user.uid;
+    if (result.user.displayName && !SOJ.me.name) SOJ.me.name = result.user.displayName;
+    soJamSaveMe();
+    await soAcctLoadProfile();
+    soAcctRenderChip();
+    toast('Signed in as ' + (result.user.displayName || result.user.email));
+    return true;
+  } catch (e) {
+    if (e.code === 'auth/operation-not-allowed') {
+      toast('Google sign-in is not enabled yet in the Firebase console');
+    } else if (e.code !== 'auth/popup-closed-by-user') {
+      toast('Sign-in failed: ' + (e.code || e.message));
+    }
+    return false;
+  }
+}
+async function soAcctSignOut() {
+  try {
+    if (typeof firebase !== 'undefined' && firebase.auth) {
+      await firebase.auth().signOut();
+      await firebase.auth().signInAnonymously();
+      const u = firebase.auth().currentUser;
+      if (u) SOJ.me.uid = u.uid;
+    }
+  } catch (e) {}
+  soAcct.user = null;
+  soAcct.profile = null;
+  soAcctRenderChip();
+  soAcctRender();
+  toast('Signed out - local projects untouched');
+}
+async function soAcctLoadProfile() {
+  const uid = soAcctUid();
+  soAcct.profile = await soAcctGet('so_profiles', uid);
+  if (!soAcct.profile) {
+    soAcct.profile = {
+      name: (soAcct.user && soAcct.user.displayName) || SOJ.me.name || '',
+      username: '', roles: '', bio: '', color: '#059669',
+      photoURL: (soAcct.user && soAcct.user.photoURL) || '',
+      public: false,
+    };
+  }
+  if (soAcct.profile.name) { SOJ.me.name = soAcct.profile.name; soJamSaveMe(); }
+  return soAcct.profile;
+}
+async function soAcctSaveProfile(patch) {
+  await soAcctLoadProfile();
+  Object.assign(soAcct.profile, patch);
+  await soAcctSet('so_profiles', soAcctUid(), soAcct.profile);
+  if (soAcct.profile.name) { SOJ.me.name = soAcct.profile.name; soJamSaveMe(); }
+  soAcctRenderChip();
+  return soAcct.profile;
+}
+async function soGroupCreate(name) {
+  const uid = soAcctUid();
+  const id = 'grp' + Date.now().toString(36) + Math.floor(Math.random() * 999);
+  const group = {
+    name: name || 'My band', owner: uid,
+    members: { [uid]: 'owner' }, invites: [],
+    createdAt: Date.now(),
+  };
+  await soAcctSet('so_groups', id, group);
+  await soAcctLoadGroups();
+  return Object.assign({ id }, group);
+}
+async function soAcctLoadGroups() {
+  const uid = soAcctUid();
+  const all = await soAcctList('so_groups');
+  soAcct.groups = all.filter(g => g.members && g.members[uid]);
+  return soAcct.groups;
+}
+async function soGroupInvite(groupId, who) {
+  const g = await soAcctGet('so_groups', groupId);
+  if (!g) return false;
+  g.invites = g.invites || [];
+  if (who && !g.invites.includes(who)) g.invites.push(who);
+  await soAcctSet('so_groups', groupId, { invites: g.invites });
+  return location.origin + location.pathname + '?group=' + groupId;
+}
+async function soGroupJoin(groupId) {
+  const g = await soAcctGet('so_groups', groupId);
+  if (!g) { toast('Group not found'); return false; }
+  const uid = soAcctUid();
+  g.members = g.members || {};
+  if (!g.members[uid]) g.members[uid] = 'member';
+  await soAcctSet('so_groups', groupId, { members: g.members });
+  await soAcctLoadGroups();
+  toast('Joined ' + g.name);
+  return true;
+}
+async function soProjectShare(perm, groupId) {
+  const data = await soProjCapture();
+  /* cloud copy: settings/notes only; samples + takes stay local
+     (Firestore doc cap 1MB; we cap at ~900KB and say so) */
+  const slim = JSON.parse(JSON.stringify(data, (k, v) => v instanceof Float32Array ? undefined : v));
+  if (slim.ext) { delete slim.ext.sampleBuffers; delete slim.ext.instBuffers; }
+  if (slim.booth) slim.booth.takes = [];
+  if (slim.extra && slim.extra.tracks) slim.extra.tracks.takes = [];
+  const json = JSON.stringify(slim);
+  if (json.length > 900000) {
+    toast('Project too large to share (' + Math.round(json.length / 1024) + 'KB, cap 900KB)');
+    return null;
+  }
+  const id = 'shr' + Date.now().toString(36);
+  const cur = soProjCurrent();
+  await soAcctSet('so_shared_projects', id, {
+    owner: soAcctUid(), name: cur ? cur.name : 'Untitled',
+    perm: perm || 'view', groupId: groupId || null,
+    collaborators: {}, data: json, updatedAt: Date.now(),
+    note: 'Samples and vocal takes stay on the owner device',
+  });
+  toast('Shared (samples/takes stay local)');
+  return id;
+}
+function soAcctInitials(name) {
+  return (name || '?').split(/\s+/).map(w => w[0]).slice(0, 2).join('').toUpperCase();
+}
+function soAcctRenderChip() {
+  const chip = $('#soAcctChip');
+  if (!chip) return;
+  const name = (soAcct.profile && soAcct.profile.name) ||
+    (soAcct.user && soAcct.user.displayName) || '';
+  chip.innerHTML = soAcct.user
+    ? '<span style="display:inline-grid;place-items:center;width:26px;height:26px;border-radius:50%;background:' +
+      ((soAcct.profile && soAcct.profile.color) || '#059669') + ';color:#fff;font-size:11px;font-weight:800">' +
+      soEsc(soAcctInitials(name)) + '</span><span>' + soEsc(name || 'Account') + '</span>'
+    : '<span>Sign in</span>';
+}
+function soAcctRender() {
+  const host = $('#soAcctBody');
+  if (!host) return;
+  const p = soAcct.profile || { name: '', username: '', roles: '', bio: '', color: '#059669', public: false };
+  const input = (id, label, val, ph) =>
+    '<div style="margin:10px 0"><div style="font-size:12px;color:#71717a;margin-bottom:4px">' + label + '</div>' +
+    '<input id="' + id + '" type="text" value="' + soEsc(val || '') + '" placeholder="' + ph +
+    '" style="width:100%;height:48px;padding:0 12px;border-radius:12px;background:#18181b;border:1px solid #27272a;color:#fff"></div>';
+  host.innerHTML =
+    (soAcct.user
+      ? '<div style="font-size:14px;color:#d4d4d8;margin-bottom:6px">Signed in as <b>' +
+        soEsc(soAcct.user.email || soAcct.user.displayName || '') + '</b></div>' +
+        '<button id="soAcctSignOut" style="' + SO_TT_BTN + '">Sign out</button>'
+      : '<button id="soAcctGoogle" style="width:100%;min-height:52px;border-radius:14px;background:#fff;color:#111;border:none;font-size:15px;font-weight:700">Sign in with Google</button>' +
+        '<div style="font-size:12px;color:#71717a;margin-top:8px">Signed out, everything still works locally. Signing in adds profiles, bands and sharing.</div>') +
+    '<div style="font-size:12px;font-weight:700;letter-spacing:.08em;color:#71717a;text-transform:uppercase;margin:18px 0 4px">Profile</div>' +
+    input('soAcctName', 'Display name', p.name, 'Your name') +
+    input('soAcctUsername', 'Username', p.username, 'username') +
+    input('soAcctRoles', 'Instruments / roles', p.roles, 'Guitar, vocals, producer') +
+    input('soAcctBio', 'Bio', p.bio, 'Short bio') +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:12px 0">' +
+      '<button id="soAcctPublic" aria-pressed="' + !!p.public + '" style="' + (p.public ? SO_TT_BTN_ON : SO_TT_BTN) + '">' +
+        (p.public ? 'Profile public' : 'Profile private') + '</button>' +
+      '<button id="soAcctSave" style="' + SO_TT_BTN_ON + '">Save profile</button>' +
+    '</div>' +
+    '<div style="font-size:12px;font-weight:700;letter-spacing:.08em;color:#71717a;text-transform:uppercase;margin:18px 0 6px">Bands and groups</div>' +
+    (soAcct.groups.length ? soAcct.groups.map(g =>
+      '<div style="padding:10px;border:1px solid #18181b;border-radius:12px;margin-bottom:6px;background:#09090b">' +
+        '<div style="font-size:15px;font-weight:700;color:#fff">' + soEsc(g.name) + '</div>' +
+        '<div style="font-size:12px;color:#71717a">' + Object.keys(g.members || {}).length + ' member(s) · you: ' +
+          soEsc((g.members || {})[soAcctUid()] || 'member') + '</div>' +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">' +
+          '<input data-group-invite="' + g.id + '" type="text" placeholder="Invite username or email" style="flex:1;min-width:150px;height:44px;padding:0 10px;border-radius:10px;background:#18181b;border:1px solid #27272a;color:#fff">' +
+          '<button data-group-invite-btn="' + g.id + '" style="' + SO_TT_BTN + '">Invite</button>' +
+          '<button data-group-share="' + g.id + '" style="' + SO_TT_BTN + '">Share project</button>' +
+        '</div></div>').join('')
+      : '<div style="font-size:13px;color:#71717a;padding:6px 0">No groups yet.</div>') +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">' +
+      '<input id="soGroupName" type="text" placeholder="Band / group name" style="flex:1;min-width:150px;height:48px;padding:0 12px;border-radius:12px;background:#18181b;border:1px solid #27272a;color:#fff">' +
+      '<button id="soGroupCreate" style="' + SO_TT_BTN_ON + '">Create group</button>' +
+    '</div>' +
+    '<div style="margin-top:16px"><button id="soAcctShareProject" style="' + SO_TT_BTN + '">Share current project (view)</button></div>';
+  const on = (id, fn) => { const el = host.querySelector(id); if (el) fn(el); };
+  on('#soAcctGoogle', el => el.onclick = async () => { await soAcctSignInGoogle(); soAcctRender(); });
+  on('#soAcctSignOut', el => el.onclick = soAcctSignOut);
+  on('#soAcctSave', el => el.onclick = async () => {
+    await soAcctSaveProfile({
+      name: host.querySelector('#soAcctName').value.trim(),
+      username: host.querySelector('#soAcctUsername').value.trim(),
+      roles: host.querySelector('#soAcctRoles').value.trim(),
+      bio: host.querySelector('#soAcctBio').value.trim(),
+    });
+    toast('Profile saved');
+    soAcctRender();
+  });
+  on('#soAcctPublic', el => el.onclick = async () => {
+    await soAcctSaveProfile({ public: !(soAcct.profile && soAcct.profile.public) });
+    soAcctRender();
+  });
+  on('#soGroupCreate', el => el.onclick = async () => {
+    await soGroupCreate(host.querySelector('#soGroupName').value.trim() || undefined);
+    soAcctRender();
+  });
+  host.querySelectorAll('[data-group-invite-btn]').forEach(b => b.onclick = async () => {
+    const inputEl = host.querySelector('[data-group-invite="' + b.dataset.groupInviteBtn + '"]');
+    const link = await soGroupInvite(b.dataset.groupInviteBtn, inputEl.value.trim());
+    toast('Invite saved. Link: ' + link);
+  });
+  host.querySelectorAll('[data-group-share]').forEach(b => b.onclick = () =>
+    soProjectShare('edit', b.dataset.groupShare));
+  on('#soAcctShareProject', el => el.onclick = () => soProjectShare('view', null));
+}
+async function soAcctOpen() {
+  let ov = $('#soAcctOverlay');
+  if (!ov) {
+    ov = document.createElement('div');
+    ov.id = 'soAcctOverlay';
+    ov.style.cssText = 'position:fixed;inset:0;z-index:96;background:rgba(0,0,0,.7);display:none;align-items:flex-end;justify-content:center';
+    ov.innerHTML =
+      '<div role="dialog" aria-label="Account" style="background:#09090b;border:1px solid #27272a;border-bottom:none;border-radius:20px 20px 0 0;width:100%;max-width:560px;max-height:92dvh;display:flex;flex-direction:column">' +
+        '<div style="display:flex;align-items:center;gap:8px;padding:14px 16px 8px">' +
+          '<div style="font-size:18px;font-weight:700;color:#fff;flex:1">Account</div>' +
+          '<button id="soAcctClose" style="' + SO_TT_BTN + '">Done</button></div>' +
+        '<div id="soAcctBody" style="overflow-y:auto;padding:8px 16px 24px;-webkit-overflow-scrolling:touch"></div></div>';
+    document.body.appendChild(ov);
+    ov.querySelector('#soAcctClose').onclick = () => { ov.style.display = 'none'; };
+    ov.addEventListener('click', e => { if (e.target === ov) ov.style.display = 'none'; });
+  }
+  ov.style.display = 'flex';
+  await soAcctLoadProfile();
+  await soAcctLoadGroups();
+  soAcctRender();
+}
+function soBuildAccounts() {
+  if ($('#soAcctChip')) return;
+  const chip = document.createElement('button');
+  chip.id = 'soAcctChip';
+  chip.style.cssText = 'position:fixed;left:12px;top:calc(64px + env(safe-area-inset-top));z-index:79;display:flex;align-items:center;gap:7px;height:40px;padding:0 14px;border-radius:999px;background:rgba(24,24,27,.92);color:#d4d4d8;border:1px solid #27272a;font-size:13px;font-weight:700;box-shadow:0 4px 16px rgba(0,0,0,.5)';
+  chip.onclick = soAcctOpen;
+  document.body.appendChild(chip);
+  soAcctRenderChip();
+  /* group invite link */
+  const params = new URLSearchParams(location.search);
+  const groupId = params.get('group');
+  if (groupId) setTimeout(() => soGroupJoin(groupId), 1500);
+  /* watch auth state once Firebase loads */
+  const watch = setInterval(() => {
+    if (typeof firebase !== 'undefined' && firebase.auth && firebase.apps.length) {
+      clearInterval(watch);
+      firebase.auth().onAuthStateChanged(u => {
+        soAcct.user = (u && !u.isAnonymous) ? u : null;
+        soAcctRenderChip();
+      });
+    }
+  }, 800);
+  setTimeout(() => clearInterval(watch), 30000);
+}
+SO.account = {
+  signIn: soAcctSignInGoogle, signOut: soAcctSignOut, open: soAcctOpen,
+  profile: () => soAcct.profile, saveProfile: soAcctSaveProfile,
+  createGroup: soGroupCreate, groups: () => soAcct.groups,
+  invite: soGroupInvite, join: soGroupJoin, shareProject: soProjectShare,
+  backend: soAcctBackend, state: () => soAcct,
+};
+
+
 /* ================= Settings — dynamics, display, layout =================
    Kyle, Dec 26 2026: mobile-friendly dynamics (Off / 25 / 50 / 75 / 100%
    velocity, desktop too), a Settings specificity switch to the fine
@@ -12987,6 +13311,7 @@ soBuildBeatShade();
 soBuildTrackModes();
 soBuildDragCopy();
 soBuildPatternBank();
+soBuildAccounts();
 soBuildSettings();
 renderSampleList();
 soJamInit();

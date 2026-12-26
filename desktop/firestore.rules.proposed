@@ -1,0 +1,63 @@
+rules_version = '2';
+// PROPOSED rules for accounts/profiles/groups/sharing.
+// NOT DEPLOYED. Kyle approval required before pasting into the
+// Firebase console (groovelab-coisp) or deploying via CLI.
+// These ADD so_groups + so_shared_projects and tighten so_profiles;
+// existing so_sessions rules must be merged with what is live.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isOwner(uid) { return signedIn() && request.auth.uid == uid; }
+
+    // Profiles: owner writes; read if public or owner.
+    match /so_profiles/{uid} {
+      allow read: if isOwner(uid) || resource.data.public == true;
+      allow create, update: if isOwner(uid);
+      allow delete: if isOwner(uid);
+    }
+
+    // Groups: members read; owner manages; invited users may join
+    // (add only themselves as member).
+    match /so_groups/{groupId} {
+      allow read: if signedIn() &&
+        request.auth.uid in resource.data.members;
+      allow create: if signedIn() &&
+        request.resource.data.owner == request.auth.uid &&
+        request.resource.data.members[request.auth.uid] == 'owner';
+      allow update: if signedIn() && (
+        resource.data.owner == request.auth.uid ||
+        // join: only own membership key changes, role must be member
+        (request.resource.data.diff(resource.data).affectedKeys()
+           .hasOnly(['members']) &&
+         request.resource.data.members[request.auth.uid] == 'member' &&
+         request.resource.data.members.size() ==
+           resource.data.members.size() + 1)
+      );
+      allow delete: if signedIn() &&
+        resource.data.owner == request.auth.uid;
+    }
+
+    // Shared projects: owner + collaborators + group members read;
+    // owner or edit-collaborators write.
+    match /so_shared_projects/{id} {
+      function isCollab() {
+        return signedIn() &&
+          request.auth.uid in resource.data.collaborators;
+      }
+      function canEdit() {
+        return isOwner(resource.data.owner) ||
+          (isCollab() &&
+           resource.data.collaborators[request.auth.uid] == 'edit');
+      }
+      allow read: if isOwner(resource.data.owner) || isCollab() ||
+        (resource.data.groupId != null && signedIn() &&
+         request.auth.uid in
+           get(/databases/$(database)/documents/so_groups/$(resource.data.groupId)).data.members);
+      allow create: if signedIn() &&
+        request.resource.data.owner == request.auth.uid;
+      allow update: if canEdit();
+      allow delete: if isOwner(resource.data.owner);
+    }
+  }
+}
