@@ -639,7 +639,8 @@ async function soSaveExtension() {
   tx.objectStore('projects').put({ meta, instBuffers: ser, voices: Object.assign({}, soTrackVoices), bend: (typeof soBendSerialize === 'function') ? soBendSerialize() : {},
     play: (typeof soPlaySerialize === 'function') ? soPlaySerialize() : null,
     boards: (typeof soBoardsSerialize === 'function') ? soBoardsSerialize() : {},
-    timeline: (typeof soTlSerialize === 'function') ? soTlSerialize() : null }, 'autosave-so');
+    timeline: (typeof soTlSerialize === 'function') ? soTlSerialize() : null,
+    tracks: (typeof soTtSerialize === 'function') ? soTtSerialize() : null }, 'autosave-so');
 }
 async function soLoadExtension() {
   const db = await dbPromise;
@@ -676,6 +677,7 @@ async function soLoadExtension() {
   if (typeof soPlayLoad === 'function') soPlayLoad(data.play);
   if (typeof soBoardsLoad === 'function') soBoardsLoad(data.boards);
   if (typeof soTlLoad === 'function') soTlLoad(data.timeline);
+  if (typeof soTtLoad === 'function' && data.tracks) soTtLoad(data.tracks);
   renderSampleList();
 }
 
@@ -838,7 +840,7 @@ onMidi = function (e) {
     if (soSnap) n = soNearestScaleNote(n);
     n = soClamp(n, 0, NOTES - 1);
     const idx = pianoPattern.findIndex(p => p.step === step && p.note === n && p.track === currentPianoTrack);
-    if (idx === -1) pianoPattern.push({ step, note: n, vel: vel / 127, track: currentPianoTrack, len: 1 });
+    if (idx === -1) pianoPattern.push({ step, note: n, vel: soDynVel(vel / 127), track: currentPianoTrack, len: 1 });
     drawPianoNotes();
   }
   _soOnMidi(e);
@@ -7478,6 +7480,7 @@ async function soProjCapture() {
       fret: Object.assign({}, soFret), dj: JSON.parse(JSON.stringify(soDjSettings)), band: JSON.parse(JSON.stringify(soBand)),
       tune: Object.assign({}, soTune), mixer,
       timeline: soTlSerialize(),
+      tracks: soTtSerialize(),
       projectClips: JSON.parse(JSON.stringify(projectClips)),
       arrangement: JSON.parse(JSON.stringify(arrangement)),
     },
@@ -7597,6 +7600,7 @@ async function soProjApply(data) {
   if (extra.dj) { soDjSettings = extra.dj; try { localStorage.setItem('so-dj', JSON.stringify(soDjSettings)); } catch (e) {} }
   if (extra.tune) { Object.assign(soTune, extra.tune); try { localStorage.setItem('so-autotune', JSON.stringify(soTune)); } catch (e) {} }
   soTlLoad(extra.timeline || null);
+  soTtLoad(extra.tracks || null);
   projectClips = extra.projectClips || {};
   arrangement = extra.arrangement || [];
   /* samples + voices + bend/play/boards */
@@ -7661,7 +7665,7 @@ function soProjHash() {
     return JSON.stringify({
       bpm, swing, pattern, sounds, pianoPattern, timeSig, patternLengthBars,
       offbeat, sections, key: soKeyRoot, scale: $('#scale') ? $('#scale').value : '',
-      voices: soTrackVoices, bend: soBendSerialize(), play: soPlaySerialize(), boards: soBoardsSerialize(), timeline: soTlSerialize(),
+      voices: soTrackVoices, bend: soBendSerialize(), play: soPlaySerialize(), boards: soBoardsSerialize(), timeline: soTlSerialize(), tracks: soTtSerializeMeta(),
       samples: soSamples.map(s => [s.id, s.kind, s.target]),
       custom: Object.keys(customBuffers), inst: Object.keys(soInstBuffers),
       booth: { layers: soVb.layers.map(l => [l.id, l.kind, l.comp, l.takes.map(t => t.id), l.mute, l.solo, l.vol, l.pan, l.preset]),
@@ -9501,6 +9505,913 @@ SO.timeline = {
   fmtTime: soTlFmtTime,
 };
 
+/* ================= 17. Track types: acoustic / vocal / spoken / line in / bluetooth / MIDI =================
+   Source-specific tracks. Audio tracks record real input (mic / line /
+   Bluetooth-as-mic) through a tailored chain; takes stay local (Jam
+   syncs notes/settings only, like samples). MIDI tracks use Web MIDI:
+   device list, channel, CC learn, velocity curve, record to roll.
+   Bluetooth audio only exists here if the OS/browser exposes it as an
+   input device — no fake devices, ever. */
+workletSources['bf-tt-gate'] = `
+class TtGate extends AudioWorkletProcessor {
+  static get parameterDescriptors() { return [{ name: 'threshold', defaultValue: -42, minValue: -80, maxValue: 0 }]; }
+  constructor() { super(); this.env = 0; }
+  process(inputs, outputs, params) {
+    const inp = inputs[0], out = outputs[0];
+    if (!inp.length) return true;
+    const thr = Math.pow(10, params.threshold[0] / 20);
+    for (let i = 0; i < inp[0].length; i++) {
+      let peak = 0;
+      for (let c = 0; c < inp.length; c++) peak = Math.max(peak, Math.abs(inp[c][i]));
+      const target = peak > thr ? 1 : 0;
+      this.env += (target - this.env) * (target > this.env ? 0.35 : 0.004);
+      for (let c = 0; c < out.length; c++) out[c][i] = (inp[c] ? inp[c][i] : inp[0][i]) * this.env;
+    }
+    return true;
+  }
+}
+registerProcessor('bf-tt-gate', TtGate);
+`;
+const SO_TT_TYPES = {
+  acoustic:  { name: 'Acoustic',    src: 'mic',  hint: 'Mic · room chain · tuner' },
+  vocal:     { name: 'Vocal',       src: 'mic',  hint: 'Mic · Vocal Booth chain' },
+  spoken:    { name: 'Spoken Word', src: 'mic',  hint: 'Mic · gate · chapters' },
+  linein:    { name: 'Line In',     src: 'line', hint: 'Interface · amp · DI' },
+  bluetooth: { name: 'Bluetooth',   src: 'bt',   hint: 'BT audio or BT MIDI' },
+  midi:      { name: 'MIDI',        src: 'midi', hint: 'Web MIDI · learn · record' },
+};
+const SO_TT_CHAINS = {
+  acoustic: { preset: 'room', tune: 0, deess: 0.15, comp: 0.35, eqLow: -1, eqMid: 0, eqHigh: 1, doubler: 0, reverb: 0.25, delay: 0, fun: 'none', funAmt: 0.6 },
+  spoken:   { preset: 'spoken', tune: 0, deess: 0.65, comp: 0.55, eqLow: -3, eqMid: 2, eqHigh: 1, doubler: 0, reverb: 0.04, delay: 0, fun: 'none', funAmt: 0.6 },
+};
+let soTt = { tracks: [], sel: null };
+let soTtSeq = 0;
+let soTtInput = null;   // {trackId, stream, src, gain, analyser, chain, monitorGain, timer, level, freq}
+let soTtRec = null;     // {trackId, nodes:[], chunks, diChunks, startedAt, recStart}
+let soTtPlay = null;    // {trackId, src, startedAt, dur}
+let soTtDevices = [];   // [{deviceId,label}] session only; labels persist, ids do not
+let soTtMidi = { access: null, inputs: [], learn: null, lastCc: null };
+const soTtDeviceIds = {}; // trackId -> deviceId (session only)
+
+function soTtTrack(id) { return soTt.tracks.find(t => t.id === id); }
+function soTtSel() { return soTtTrack(soTt.sel) || soTt.tracks[0] || null; }
+function soTtDefaults(type) {
+  const n = soTt.tracks.filter(t => t.type === type).length + 1;
+  return {
+    id: 'tt' + (++soTtSeq) + '-' + Date.now().toString(36), type,
+    name: SO_TT_TYPES[type].name + (n > 1 ? ' ' + n : ''),
+    arm: false, monitor: false, gain: 1, vol: 0.9, pan: 0, mute: false,
+    countIn: type === 'acoustic' || type === 'vocal',
+    latencyMs: type === 'bluetooth' ? 180 : 0,
+    deviceLabel: '', channel: 0, lineChannel: 0, diDual: false,
+    ampModel: 'clean', gateDb: -42, loopSong: false,
+    btKind: 'audio', velCurve: 'dynamics', midiMap: {}, markers: [],
+    keeperId: null, takes: [],
+  };
+}
+function soTtAdd(type) {
+  const t = soTtDefaults(type);
+  soTt.tracks.push(t);
+  soTt.sel = t.id;
+  soTtRender();
+  const inJam = typeof SOJ !== 'undefined' && SOJ.session && SOJ.mode === 'live';
+  if (inJam && type !== 'midi') toast('Audio tracks stay on this device in Jam');
+  return t;
+}
+function soTtChainCfg(t) {
+  if (t.type === 'vocal') return Object.assign({}, soVb.chain);
+  if (SO_TT_CHAINS[t.type]) return Object.assign({}, SO_TT_CHAINS[t.type]);
+  return Object.assign({}, SO_TT_CHAINS.acoustic);
+}
+/* Build the type chain in any context: input -> [gate] -> vocal-style
+   chain or amp -> output. Line-in/bluetooth-audio get the amp pedal. */
+function soTtBuildChain(ctx, t) {
+  const input = ctx.createGain(), output = ctx.createGain();
+  let head = input;
+  const disposers = [];
+  if (t.type === 'spoken') {
+    try {
+      const gate = new AudioWorkletNode(ctx, 'bf-tt-gate');
+      gate.parameters.get('threshold').value = t.gateDb;
+      head.connect(gate); head = gate;
+    } catch (e) {}
+  }
+  if (t.type === 'linein' || (t.type === 'bluetooth' && t.btKind === 'audio')) {
+    const amp = soBuildPedal(ctx, Object.assign(soPedalDefaults('amp'), { model: t.ampModel }));
+    amp.apply(Object.assign(soPedalDefaults('amp'), { model: t.ampModel }));
+    head.connect(amp.input); head = amp.output;
+  } else if (t.type !== 'midi') {
+    const chain = soVbBuildChain(ctx, soTtChainCfg(t));
+    head.connect(chain.input); head = chain.output;
+    disposers.push(() => chain.dispose());
+  }
+  head.connect(output);
+  return { input, output, dispose: () => disposers.forEach(fn => fn()) };
+}
+
+/* ---------- devices / permission ---------- */
+async function soTtRefreshDevices() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) { soTtDevices = []; return soTtDevices; }
+  try {
+    const all = await navigator.mediaDevices.enumerateDevices();
+    soTtDevices = all.filter(d => d.kind === 'audioinput')
+      .map((d, i) => ({ deviceId: d.deviceId, label: d.label || ('Input ' + (i + 1)) }));
+  } catch (e) { soTtDevices = []; }
+  return soTtDevices;
+}
+function soTtState(msg) { const el = $('#soTtState'); if (el) el.textContent = msg || ''; }
+async function soTtInputStart(t) {
+  if (soTtInput && soTtInput.trackId === t.id) return true;
+  soTtInputStop();
+  await initAudio();
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    soTtState('No audio input in this browser.');
+    return false;
+  }
+  const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+  if (soTtDeviceIds[t.id]) audio.deviceId = { exact: soTtDeviceIds[t.id] };
+  if (t.type === 'linein') audio.channelCount = { ideal: 2 };
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio });
+  } catch (e) {
+    soTtState(e && e.name === 'NotAllowedError'
+      ? 'Input blocked. Allow microphone access, then tap Enable input.'
+      : 'No input device found. Plug one in, then tap Enable input.');
+    soTtRender();
+    return false;
+  }
+  const src = audioCtx.createMediaStreamSource(stream);
+  let head = src;
+  if (t.type === 'linein' && t.lineChannel > 0) {
+    const split = audioCtx.createChannelSplitter(2);
+    const pick = audioCtx.createGain();
+    src.connect(split);
+    try { split.connect(pick, t.lineChannel - 1); } catch (e) { split.connect(pick, 0); }
+    head = pick;
+  }
+  const gain = audioCtx.createGain(); gain.gain.value = t.gain;
+  const analyser = audioCtx.createAnalyser(); analyser.fftSize = 2048;
+  head.connect(gain); gain.connect(analyser);
+  const chain = soTtBuildChain(audioCtx, t);
+  const monitorGain = audioCtx.createGain();
+  monitorGain.gain.value = t.monitor ? t.vol : 0;
+  const pan = audioCtx.createStereoPanner ? audioCtx.createStereoPanner() : null;
+  gain.connect(chain.input);
+  if (pan) { pan.pan.value = t.pan; chain.output.connect(pan); pan.connect(monitorGain); }
+  else chain.output.connect(monitorGain);
+  monitorGain.connect(masterGain);
+  const buf = new Float32Array(2048);
+  const timer = setInterval(() => {
+    analyser.getFloatTimeDomainData(buf);
+    let peak = 0, sum = 0;
+    for (let i = 0; i < buf.length; i++) { peak = Math.max(peak, Math.abs(buf[i])); sum += buf[i] * buf[i]; }
+    const rms = Math.sqrt(sum / buf.length);
+    if (soTtInput) { soTtInput.level = peak; soTtInput.rms = rms; }
+    const meter = $('#soTtMeterFill');
+    if (meter) {
+      meter.style.width = Math.min(100, peak * 100) + '%';
+      meter.style.background = peak > 0.95 ? '#ef4444' : peak > 0.7 ? '#f59e0b' : '#10b981';
+    }
+    const db = $('#soTtMeterDb');
+    if (db) db.textContent = peak > 0.001 ? Math.round(20 * Math.log10(peak)) + ' dB' : '-inf dB';
+    if (t.type === 'acoustic' || t.type === 'vocal') {
+      const f = soDetectPitch(buf, audioCtx.sampleRate);
+      if (soTtInput) soTtInput.freq = f || 0;
+      const el = $('#soTtTuner');
+      if (el) {
+        if (f) {
+          const midi = 69 + 12 * Math.log2(f / 440);
+          const near = Math.round(midi), cents = Math.round((midi - near) * 100);
+          el.textContent = soPlayNoteName(near) + ' ' + (cents >= 0 ? '+' : '') + cents + 'c · ' + Math.round(f) + ' Hz';
+        } else el.textContent = '-';
+      }
+    }
+  }, 60);
+  soTtInput = { trackId: t.id, stream, src, head, gain, analyser, chain, monitorGain, pan, timer, level: 0, rms: 0, freq: 0 };
+  const track0 = stream.getAudioTracks()[0];
+  if (track0 && track0.label) t.deviceLabel = track0.label;
+  await soTtRefreshDevices();
+  soTtState('');
+  soTtRender();
+  return true;
+}
+function soTtInputStop() {
+  if (!soTtInput) return;
+  clearInterval(soTtInput.timer);
+  soTtInput.stream.getTracks().forEach(x => x.stop());
+  try { soTtInput.src.disconnect(); soTtInput.chain.output.disconnect(); soTtInput.monitorGain.disconnect(); } catch (e) {}
+  soTtInput.chain.dispose();
+  soTtInput = null;
+}
+
+/* ---------- recording ---------- */
+async function soTtRecordToggle(t) {
+  if (soTtRec) { soTtRecordStop(); return; }
+  if (t.type === 'midi' || (t.type === 'bluetooth' && t.btKind === 'midi')) {
+    t.arm = !t.arm;
+    soTtRender();
+    toast(t.arm ? 'MIDI record armed - press Play' : 'MIDI record off');
+    return;
+  }
+  if (!await soTtInputStart(t)) return;
+  let capture, diCapture = null;
+  try {
+    capture = new AudioWorkletNode(audioCtx, 'bf-vb-capture');
+    if (t.type === 'linein' && t.diDual) diCapture = new AudioWorkletNode(audioCtx, 'bf-vb-capture');
+  } catch (e) { soTtState('Recording unavailable in this browser.'); return; }
+  const chunks = [], diChunks = [];
+  capture.port.onmessage = e => chunks.push(e.data);
+  soTtInput.gain.connect(capture);
+  if (diCapture) {
+    diCapture.port.onmessage = e => diChunks.push(e.data);
+    soTtInput.chain.output.connect(diCapture); // amped print; main capture is the DI
+  }
+  let recStart = audioCtx.currentTime + 0.05;
+  if (t.countIn) {
+    if (!isPlaying) { const pb = $('#playBtn'); if (pb) pb.click(); }
+    soVbClicks(recStart, 4);
+    recStart += 4 * 60 / bpm;
+  }
+  soTtRec = { trackId: t.id, capture, diCapture, chunks, diChunks, recStart, startedAt: audioCtx.currentTime };
+  t.arm = true;
+  soTtState(t.countIn ? 'Count-in...' : 'Recording...');
+  soTtRender();
+}
+function soTtChunksToBuffer(chunks, trimStartSec, latencyMs) {
+  const total = chunks.reduce((a, c) => a + c.length, 0);
+  const raw = new Float32Array(total);
+  let o = 0;
+  chunks.forEach(c => { raw.set(c.subarray(0, Math.min(c.length, total - o)), o); o += c.length; });
+  const sr = audioCtx.sampleRate;
+  const skip = Math.max(0, Math.floor((trimStartSec + (latencyMs || 0) / 1000) * sr));
+  const data = raw.subarray(Math.min(skip, Math.max(0, raw.length - 1)));
+  const buf = audioCtx.createBuffer(1, Math.max(1, data.length), sr);
+  buf.getChannelData(0).set(data);
+  return buf;
+}
+function soTtRecordStop() {
+  if (!soTtRec) return;
+  const t = soTtTrack(soTtRec.trackId);
+  const trim = Math.max(0, soTtRec.recStart - soTtRec.startedAt);
+  const buf = soTtChunksToBuffer(soTtRec.chunks, trim, t ? t.latencyMs : 0);
+  let diBuf = null;
+  if (soTtRec.diCapture && soTtRec.diChunks.length) {
+    diBuf = soTtChunksToBuffer(soTtRec.diChunks, trim, t ? t.latencyMs : 0);
+  }
+  try { soTtInput && soTtInput.gain.disconnect(soTtRec.capture); } catch (e) {}
+  try { soTtInput && soTtRec.diCapture && soTtInput.chain.output.disconnect(soTtRec.diCapture); } catch (e) {}
+  soTtRec = null;
+  if (t) {
+    const take = { id: 'take' + (++soTtSeq) + '-' + Date.now().toString(36),
+      name: 'Take ' + (t.takes.length + 1), created: Date.now(), buffer: buf };
+    t.takes.push(take);
+    if (!t.keeperId) t.keeperId = take.id;
+    soTtStoreTake(take, t.id);
+    if (diBuf) {
+      const ampTake = { id: 'take' + (++soTtSeq) + '-' + Date.now().toString(36),
+        name: take.name + ' (amped)', created: Date.now(), buffer: diBuf };
+      t.takes.push(ampTake);
+      soTtStoreTake(ampTake, t.id);
+    }
+    soTtState('');
+    toast('Take saved');
+  }
+  soTtRender();
+}
+function soTtKeeper(t) { return t.takes.find(x => x.id === t.keeperId) || t.takes[t.takes.length - 1] || null; }
+async function soTtPlayTake(t, take) {
+  await initAudio();
+  soTtStopPlay();
+  const buf = take && take.buffer;
+  if (!buf) { toast('No take yet'); return; }
+  const src = audioCtx.createBufferSource(); src.buffer = buf;
+  const chain = soTtBuildChain(audioCtx, t);
+  const g = audioCtx.createGain(); g.gain.value = t.mute ? 0 : t.vol;
+  const pan = audioCtx.createStereoPanner ? audioCtx.createStereoPanner() : null;
+  src.connect(chain.input);
+  if (pan) { pan.pan.value = t.pan; chain.output.connect(pan); pan.connect(g); }
+  else chain.output.connect(g);
+  g.connect(masterGain);
+  src.onended = () => { if (soTtPlay && soTtPlay.src === src) { soTtPlay = null; soTtRender(); } };
+  src.start();
+  soTtPlay = { trackId: t.id, takeId: take.id, src, chain, startedAt: audioCtx.currentTime, dur: buf.duration };
+  soTtRender();
+}
+function soTtStopPlay() {
+  if (!soTtPlay) return;
+  try { soTtPlay.src.onended = null; soTtPlay.src.stop(); } catch (e) {}
+  soTtPlay.chain.dispose();
+  soTtPlay = null;
+}
+/* Loop-with-song: keeper loops while transport plays. */
+setInterval(() => {
+  if (typeof isPlaying === 'undefined') return;
+  soTt.tracks.forEach(t => {
+    if (!t.loopSong || t.mute) return;
+    const keeper = soTtKeeper(t);
+    if (!keeper || !keeper.buffer) return;
+    if (isPlaying && !(soTtPlay && soTtPlay.trackId === t.id && soTtPlay.loop)) {
+      initAudio().then(() => {
+        if (!isPlaying || (soTtPlay && soTtPlay.loop)) return;
+        const src = audioCtx.createBufferSource();
+        src.buffer = keeper.buffer; src.loop = true;
+        const chain = soTtBuildChain(audioCtx, t);
+        const g = audioCtx.createGain(); g.gain.value = t.vol;
+        src.connect(chain.input); chain.output.connect(g); g.connect(masterGain);
+        src.start();
+        soTtPlay = { trackId: t.id, takeId: keeper.id, src, chain, startedAt: audioCtx.currentTime, dur: keeper.buffer.duration, loop: true };
+      });
+    }
+    if (!isPlaying && soTtPlay && soTtPlay.trackId === t.id && soTtPlay.loop) soTtStopPlay();
+  });
+}, 250);
+
+/* ---------- spoken word helpers ---------- */
+function soTtLoudness(buf) {
+  if (!buf) return null;
+  const d = buf.getChannelData(0);
+  let sum = 0, peak = 0, n = 0;
+  for (let i = 0; i < d.length; i += 4) { sum += d[i] * d[i]; peak = Math.max(peak, Math.abs(d[i])); n++; }
+  const rmsDb = 10 * Math.log10(sum / Math.max(1, n) + 1e-12);
+  return { rmsDb, peakDb: 20 * Math.log10(peak + 1e-12) };
+}
+function soTtTrimSilence(t) {
+  const keeper = soTtKeeper(t);
+  if (!keeper || !keeper.buffer) { toast('No take yet'); return null; }
+  const d = keeper.buffer.getChannelData(0), sr = keeper.buffer.sampleRate;
+  const thr = Math.pow(10, (t.gateDb + 6) / 20);
+  let start = 0, end = d.length;
+  while (start < d.length && Math.abs(d[start]) < thr) start++;
+  while (end > start && Math.abs(d[end - 1]) < thr) end--;
+  const pad = Math.floor(sr * 0.05);
+  start = Math.max(0, start - pad); end = Math.min(d.length, end + pad);
+  if (end - start < sr * 0.1) { toast('Nothing above the gate'); return null; }
+  const buf = audioCtx.createBuffer(1, end - start, sr);
+  buf.getChannelData(0).set(d.subarray(start, end));
+  const take = { id: 'take' + (++soTtSeq) + '-' + Date.now().toString(36),
+    name: keeper.name + ' trimmed', created: Date.now(), buffer: buf };
+  t.takes.push(take); t.keeperId = take.id;
+  soTtStoreTake(take, t.id);
+  toast('Trimmed ' + ((d.length - (end - start)) / sr).toFixed(1) + 's of silence');
+  soTtRender();
+  return take;
+}
+async function soTtExport(t, format) {
+  const keeper = soTtKeeper(t);
+  if (!keeper || !keeper.buffer) { toast('No take yet'); return null; }
+  if (format === 'mp3') {
+    const mime = ['audio/mpeg', 'audio/mp4', 'audio/webm;codecs=opus'].find(m =>
+      typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m));
+    if (!mime) { toast('MP3 not supported here - exporting WAV'); format = 'wav'; }
+    else {
+      const dest = audioCtx.createMediaStreamDestination();
+      const src = audioCtx.createBufferSource(); src.buffer = keeper.buffer;
+      src.connect(dest);
+      const rec = new MediaRecorder(dest.stream, { mimeType: mime });
+      const parts = [];
+      rec.ondataavailable = e => parts.push(e.data);
+      const done = new Promise(res => { rec.onstop = res; });
+      rec.start(); src.start();
+      src.onended = () => rec.stop();
+      await done;
+      const ext = mime.includes('mpeg') ? 'mp3' : mime.includes('mp4') ? 'm4a' : 'webm';
+      soVbDownload(new Blob(parts, { type: mime }), t.name.replace(/\s+/g, '-').toLowerCase() + '.' + ext);
+      toast('Exported ' + ext.toUpperCase());
+      return ext;
+    }
+  }
+  soVbDownload(soVbWavBlob(keeper.buffer), t.name.replace(/\s+/g, '-').toLowerCase() + '.wav');
+  toast('Exported WAV');
+  return 'wav';
+}
+
+/* ---------- MIDI ---------- */
+function soTtVelCurve(t, vel01) {
+  const curve = t ? t.velCurve : 'dynamics';
+  if (curve === 'linear') return soClamp(vel01, 0.01, 1);
+  if (curve === 'soft') return Math.max(0.01, Math.sqrt(vel01));
+  if (curve === 'hard') return Math.max(0.01, vel01 * vel01);
+  if (curve === 'fixed') return 0.85;
+  return soDynVel(vel01); // dynamics setting (Off/25/50/75/100 or specific)
+}
+async function soTtMidiConnect() {
+  if (!navigator.requestMIDIAccess) {
+    soTtState('Web MIDI is not available in this browser (iOS Safari has none). Use Chrome/Edge on desktop or Android.');
+    soTtRender();
+    return false;
+  }
+  try {
+    soTtMidi.access = await navigator.requestMIDIAccess();
+  } catch (e) {
+    soTtState('MIDI access denied.');
+    soTtRender();
+    return false;
+  }
+  const refresh = () => {
+    soTtMidi.inputs = [...soTtMidi.access.inputs.values()];
+    soTtMidi.inputs.forEach(inp => { inp.onmidimessage = onMidi; });
+    soTtRender();
+  };
+  soTtMidi.access.onstatechange = refresh;
+  refresh();
+  toast(soTtMidi.inputs.length ? 'MIDI: ' + soTtMidi.inputs.length + ' device(s)' : 'MIDI on - no devices yet');
+  return true;
+}
+/* Chain into the global MIDI handler: channel filter, CC learn/apply,
+   velocity curve, record-to-roll for armed MIDI/Bluetooth-MIDI tracks. */
+const _soTtOnMidi = onMidi;
+onMidi = function (e) {
+  const [st, d1, d2] = e.data;
+  const kind = st & 0xf0, ch = (st & 0x0f) + 1;
+  const armed = soTt.tracks.filter(t =>
+    (t.type === 'midi' || (t.type === 'bluetooth' && t.btKind === 'midi')) && t.arm &&
+    (!t.channel || t.channel === ch));
+  if (kind === 0xb0) { // CC
+    soTtMidi.lastCc = d1;
+    if (soTtMidi.learn) {
+      const t = soTtTrack(soTtMidi.learn.trackId);
+      if (t) {
+        t.midiMap[d1] = soTtMidi.learn.param;
+        toast('CC ' + d1 + ' -> ' + soTtMidi.learn.param);
+      }
+      soTtMidi.learn = null;
+      soTtRender();
+      return;
+    }
+    let handled = false;
+    soTt.tracks.forEach(t => {
+      const param = t.midiMap[d1];
+      if (!param) return;
+      handled = true;
+      const v = d2 / 127;
+      if (param === 'vol') { t.vol = v; if (soTtInput && soTtInput.trackId === t.id) soTtInput.monitorGain.gain.value = t.monitor ? v : 0; }
+      if (param === 'pan') { t.pan = v * 2 - 1; if (soTtInput && soTtInput.pan) soTtInput.pan.pan.value = t.pan; }
+      if (param === 'gain') { t.gain = v * 2; if (soTtInput && soTtInput.trackId === t.id) soTtInput.gain.gain.value = t.gain; }
+      if (param === 'tempo') { bpm = Math.round(60 + v * 120); const b = $('#bpm'); if (b) b.value = bpm; }
+    });
+    if (handled) soTtRender();
+    return;
+  }
+  if (kind === 0x90 && d2 > 0) {
+    const t = armed[0] || soTt.tracks.find(x => x.type === 'midi');
+    const vel = soTtVelCurve(t, d2 / 127);
+    if (armed.length && isPlaying) {
+      const absStep = playMode === 'song' ? globalStep : currentStep;
+      const step = soQuantizeStep(absStep);
+      let n = soClamp(d1 - 60, 0, NOTES - 1);
+      if (soSnap) n = soNearestScaleNote(n);
+      const idx = pianoPattern.findIndex(p => p.step === step && p.note === n && p.track === currentPianoTrack);
+      if (idx === -1) pianoPattern.push({ step, note: n, vel, track: currentPianoTrack, len: 1 });
+      else pianoPattern[idx].vel = vel;
+      drawPianoNotes();
+    }
+    /* live sound at curved velocity, channel-filtered when a MIDI
+       track is selected with a channel set */
+    const sel = soTtSel();
+    if (sel && sel.type === 'midi' && sel.channel && sel.channel !== ch) return;
+    initAudio();
+    playSynthNote(currentPianoTrack, d1 - 60, audioCtx.currentTime, vel, 1);
+    return;
+  }
+  _soTtOnMidi(e);
+};
+
+/* ---------- persistence ---------- */
+let soTtDb = null;
+function soTtOpenDb() {
+  if (soTtDb) return Promise.resolve(soTtDb);
+  return new Promise((res, rej) => {
+    const rq = indexedDB.open('so-tracks', 1);
+    rq.onupgradeneeded = () => rq.result.createObjectStore('takes', { keyPath: 'id' });
+    rq.onsuccess = () => { soTtDb = rq.result; res(soTtDb); };
+    rq.onerror = () => rej(rq.error);
+  });
+}
+async function soTtStoreTake(take, trackId) {
+  try {
+    const db = await soTtOpenDb();
+    const ch = [];
+    for (let c = 0; c < take.buffer.numberOfChannels; c++) ch.push(take.buffer.getChannelData(c).slice(0));
+    await new Promise(res => {
+      const tx = db.transaction('takes', 'readwrite');
+      tx.objectStore('takes').put({ id: take.id, trackId, name: take.name, created: take.created,
+        sr: take.buffer.sampleRate, channels: ch });
+      tx.oncomplete = res; tx.onerror = res;
+    });
+  } catch (e) {}
+}
+async function soTtDeleteStoredTake(id) {
+  try {
+    const db = await soTtOpenDb();
+    await new Promise(res => {
+      const tx = db.transaction('takes', 'readwrite');
+      tx.objectStore('takes').delete(id);
+      tx.oncomplete = res; tx.onerror = res;
+    });
+  } catch (e) {}
+}
+function soTtSerialize() {
+  const takes = [];
+  const tracks = soTt.tracks.map(t => {
+    t.takes.forEach(tk => {
+      if (tk.buffer) {
+        const s = soProjBufSer(tk.buffer);
+        takes.push({ id: tk.id, trackId: t.id, name: tk.name, created: tk.created, sr: s.sr, channels: s.channels });
+      } else if (tk.raw) {
+        takes.push({ id: tk.id, trackId: t.id, name: tk.name, created: tk.created, sr: tk.raw.sr,
+          channels: tk.raw.channels.map(c => c.slice(0)) });
+      }
+    });
+    const meta = Object.assign({}, t, { takes: undefined, arm: false, monitor: false });
+    return meta;
+  });
+  return { tracks, takes, sel: soTt.sel };
+}
+function soTtSerializeMeta() {
+  return soTt.tracks.map(t => [t.id, t.type, t.name, t.vol, t.pan, t.gain, t.keeperId,
+    t.takes.map(x => x.id), t.markers, t.midiMap, t.velCurve, t.channel, t.latencyMs]);
+}
+function soTtLoad(data) {
+  soTtInputStop(); soTtStopPlay(); soTtRec = null;
+  soTt = { tracks: [], sel: null };
+  if (!data || !Array.isArray(data.tracks)) { soTtRender(); return; }
+  data.tracks.forEach(m => {
+    if (!SO_TT_TYPES[m.type]) return;
+    const t = Object.assign(soTtDefaults(m.type), m, { takes: [], arm: false, monitor: false });
+    soTt.tracks.push(t);
+  });
+  (data.takes || []).forEach(row => {
+    const t = soTtTrack(row.trackId);
+    if (!t) return;
+    const chans = (row.channels || []).map(c => c instanceof Float32Array ? c : new Float32Array(c));
+    const take = { id: row.id, name: row.name, created: row.created, buffer: null,
+      raw: { sr: row.sr, channels: chans } };
+    t.takes.push(take);
+    soTtStoreTake({ id: row.id, name: row.name, created: row.created,
+      buffer: { numberOfChannels: chans.length, sampleRate: row.sr, getChannelData: c => chans[c] } }, t.id);
+  });
+  soTt.sel = soTtTrack(data.sel) ? data.sel : (soTt.tracks[0] || {}).id || null;
+  soTtMaterialize();
+  soTtRender();
+}
+async function soTtMaterialize() {
+  await initAudio();
+  soTt.tracks.forEach(t => t.takes.forEach(tk => {
+    if (!tk.buffer && tk.raw && tk.raw.channels.length) {
+      const buf = audioCtx.createBuffer(tk.raw.channels.length, tk.raw.channels[0].length, tk.raw.sr);
+      tk.raw.channels.forEach((c, i) => buf.getChannelData(i).set(c));
+      tk.buffer = buf;
+    }
+  }));
+  soTtRender();
+}
+async function soTtLoadStored() {
+  try {
+    const db = await soTtOpenDb();
+    const rows = await new Promise((res, rej) => {
+      const rq = db.transaction('takes').objectStore('takes').getAll();
+      rq.onsuccess = () => res(rq.result || []); rq.onerror = () => rej(rq.error);
+    });
+    rows.forEach(row => {
+      const t = soTtTrack(row.trackId);
+      if (!t || t.takes.some(x => x.id === row.id)) return;
+      t.takes.push({ id: row.id, name: row.name, created: row.created, buffer: null,
+        raw: { sr: row.sr, channels: row.channels } });
+    });
+    soTt.tracks.forEach(t => t.takes.sort((a, b) => a.created - b.created));
+    if (rows.length) soTtMaterialize();
+  } catch (e) {}
+}
+
+/* ---------- UI ---------- */
+const SO_TT_BTN = 'min-height:44px;padding:0 14px;border-radius:12px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:14px;font-weight:600';
+const SO_TT_BTN_ON = 'min-height:44px;padding:0 14px;border-radius:12px;background:#059669;color:#fff;border:1px solid #059669;font-size:14px;font-weight:600';
+const SO_TT_BTN_REC = 'min-height:44px;padding:0 14px;border-radius:12px;background:#dc2626;color:#fff;border:1px solid #dc2626;font-size:14px;font-weight:600';
+function soTtRow(label, inner) {
+  return '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:8px 0">' +
+    '<span style="min-width:86px;font-size:13px;color:#a1a1aa">' + label + '</span>' + inner + '</div>';
+}
+function soTtSlider(id, min, max, step, val) {
+  return '<input id="' + id + '" type="range" min="' + min + '" max="' + max + '" step="' + step + '" value="' + val +
+    '" style="flex:1;min-width:120px;height:44px;accent-color:#059669">';
+}
+function soTtRender() {
+  const list = $('#soTtList'), detail = $('#soTtDetail');
+  if (!list || !detail) return;
+  const sel = soTtSel();
+  list.innerHTML = soTt.tracks.length ? soTt.tracks.map(t => {
+    const on = sel && t.id === sel.id;
+    const rec = soTtRec && soTtRec.trackId === t.id;
+    return '<button data-tt-sel="' + t.id + '" style="display:flex;align-items:center;gap:8px;width:100%;min-height:52px;text-align:left;border-radius:12px;padding:0 12px;margin-bottom:6px;' +
+      (on ? 'background:#27272a;color:#fff;border:1px solid #3f3f46' : 'background:#18181b;color:#d4d4d8;border:1px solid #27272a') + '">' +
+      '<span style="width:10px;height:10px;border-radius:50%;background:' + (rec ? '#ef4444' : t.arm ? '#f59e0b' : '#3f3f46') + '"></span>' +
+      '<span style="flex:1;font-size:15px;font-weight:600">' + soEsc(t.name) + '</span>' +
+      '<span style="font-size:12px;color:#a1a1aa">' + SO_TT_TYPES[t.type].name + (t.takes.length ? ' · ' + t.takes.length + ' take' + (t.takes.length > 1 ? 's' : '') : '') + '</span>' +
+      '</button>';
+  }).join('') : '<div style="color:#71717a;font-size:14px;padding:12px 2px">No tracks yet. Add one below.</div>';
+  list.querySelectorAll('[data-tt-sel]').forEach(b => b.onclick = () => { soTt.sel = b.dataset.ttSel; soTtRender(); });
+  if (!sel) { detail.innerHTML = ''; return; }
+  const t = sel;
+  const isAudio = t.type !== 'midi' && !(t.type === 'bluetooth' && t.btKind === 'midi');
+  const isMidi = t.type === 'midi' || (t.type === 'bluetooth' && t.btKind === 'midi');
+  const inputOn = soTtInput && soTtInput.trackId === t.id;
+  const recording = soTtRec && soTtRec.trackId === t.id;
+  const keeper = soTtKeeper(t);
+  const loud = keeper && keeper.buffer ? soTtLoudness(keeper.buffer) : null;
+  let h = '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">' +
+    '<input id="soTtName" type="text" value="' + soEsc(t.name) + '" style="flex:1;min-width:120px;height:44px;padding:0 12px;border-radius:12px;background:#18181b;border:1px solid #27272a;color:#fff;font-size:15px;font-weight:600">' +
+    '<select id="soTtType" style="height:44px;border-radius:12px;background:#18181b;border:1px solid #27272a;color:#d4d4d8;padding:0 8px">' +
+    Object.entries(SO_TT_TYPES).map(([id, d]) => '<option value="' + id + '"' + (t.type === id ? ' selected' : '') + '>' + d.name + '</option>').join('') +
+    '</select>' +
+    '<button id="soTtDelete" style="' + SO_TT_BTN + ';color:#f87171">Delete</button></div>';
+  if (t.type === 'bluetooth') {
+    h += soTtRow('Kind',
+      '<button data-tt-btkind="audio" style="' + (t.btKind === 'audio' ? SO_TT_BTN_ON : SO_TT_BTN) + '">BT audio</button>' +
+      '<button data-tt-btkind="midi" style="' + (t.btKind === 'midi' ? SO_TT_BTN_ON : SO_TT_BTN) + '">BT MIDI</button>');
+    h += '<div style="font-size:12px;color:#a1a1aa;margin:4px 0">Bluetooth audio shows up only if your system exposes it as an input. Pair it in system settings first. Latency is high - compensate below.</div>';
+  }
+  if (isAudio) {
+    const devOpts = soTtDevices.length
+      ? soTtDevices.map(d => '<option value="' + soEsc(d.deviceId) + '"' +
+          (soTtDeviceIds[t.id] === d.deviceId ? ' selected' : '') + '>' + soEsc(d.label) +
+          (/bluetooth|airpods|headset|buds/i.test(d.label) ? ' (Bluetooth)' : '') + '</option>').join('')
+      : '<option value="">' + (t.deviceLabel ? soEsc(t.deviceLabel) : 'Default input') + '</option>';
+    h += soTtRow('Input',
+      '<select id="soTtDevice" style="flex:1;min-width:140px;height:44px;border-radius:12px;background:#18181b;border:1px solid #27272a;color:#d4d4d8;padding:0 8px">' + devOpts + '</select>' +
+      '<button id="soTtEnable" style="' + (inputOn ? SO_TT_BTN_ON : SO_TT_BTN) + '">' + (inputOn ? 'Input on' : 'Enable input') + '</button>');
+    if (t.type === 'linein') {
+      h += soTtRow('Channel',
+        [0, 1, 2].map(c => '<button data-tt-linech="' + c + '" style="' + (t.lineChannel === c ? SO_TT_BTN_ON : SO_TT_BTN) + '">' +
+          (c === 0 ? 'Stereo mix' : 'Ch ' + c) + '</button>').join(''));
+      h += soTtRow('Amp',
+        '<select id="soTtAmp" style="height:44px;border-radius:12px;background:#18181b;border:1px solid #27272a;color:#d4d4d8;padding:0 8px">' +
+        Object.entries(SO_AMP_MODELS).map(([id, m]) => '<option value="' + id + '"' + (t.ampModel === id ? ' selected' : '') + '>' + m.name + '</option>').join('') +
+        '</select>' +
+        '<button id="soTtDiDual" aria-pressed="' + t.diDual + '" style="' + (t.diDual ? SO_TT_BTN_ON : SO_TT_BTN) + '">DI + amped</button>' +
+        '<button id="soTtPedals" style="' + SO_TT_BTN + '">Pedalboard</button>');
+    }
+    h += soTtRow('Gain', soTtSlider('soTtGain', 0, 2, 0.01, t.gain) +
+      '<span id="soTtGainVal" style="min-width:44px;text-align:right;color:#fff;font-weight:600">' + Math.round(t.gain * 100) + '%</span>');
+    h += '<div style="display:flex;align-items:center;gap:8px;margin:8px 0">' +
+      '<span style="min-width:86px;font-size:13px;color:#a1a1aa">Level</span>' +
+      '<div style="flex:1;height:16px;border-radius:8px;background:#18181b;border:1px solid #27272a;overflow:hidden">' +
+      '<div id="soTtMeterFill" style="height:100%;width:0%;background:#10b981;transition:width .05s"></div></div>' +
+      '<span id="soTtMeterDb" style="min-width:56px;text-align:right;font-size:13px;color:#d4d4d8">-inf dB</span></div>';
+    h += soTtRow('Monitor',
+      '<button id="soTtMonitor" aria-pressed="' + t.monitor + '" style="' + (t.monitor ? SO_TT_BTN_ON : SO_TT_BTN) + '">' + (t.monitor ? 'On' : 'Off') + '</button>' +
+      (t.monitor && (t.type === 'acoustic' || t.type === 'vocal' || t.type === 'spoken')
+        ? '<span style="font-size:12px;color:#f59e0b">Headphones - speakers will feed back</span>' : ''));
+    if (t.type === 'acoustic' || t.type === 'vocal') {
+      h += soTtRow('Tuner', '<span id="soTtTuner" style="font-size:16px;font-weight:600;color:#6ee7b7">-</span>');
+    }
+    if (t.type === 'vocal') {
+      h += soTtRow('Booth',
+        '<button id="soTtBooth" style="' + SO_TT_BTN + '">Vocal Booth</button>' +
+        '<span style="font-size:12px;color:#a1a1aa">Chain, harmonies, auto tune, lyrics live there. This track records through that chain.</span>');
+    }
+    if (t.type === 'spoken') {
+      h += soTtRow('Gate', soTtSlider('soTtGate', -70, -20, 1, t.gateDb) +
+        '<span id="soTtGateVal" style="min-width:52px;text-align:right;color:#fff;font-weight:600">' + t.gateDb + ' dB</span>');
+      h += soTtRow('Loudness',
+        '<span style="font-size:14px;color:#d4d4d8">' + (loud
+          ? loud.rmsDb.toFixed(1) + ' dB RMS · peak ' + loud.peakDb.toFixed(1) + ' dB · target about -16'
+          : 'Record a take to measure') + '</span>');
+      h += soTtRow('Chapters',
+        '<button id="soTtMarker" style="' + SO_TT_BTN + '">Add marker</button>' +
+        '<span style="font-size:13px;color:#a1a1aa">' + (t.markers.length
+          ? t.markers.map(m => soEsc(m.label) + ' ' + m.t.toFixed(1) + 's').join(' · ') : 'None yet') + '</span>');
+      h += soTtRow('Finish',
+        '<button id="soTtTrim" style="' + SO_TT_BTN + '">Trim silence</button>' +
+        '<button id="soTtExportWav" style="' + SO_TT_BTN + '">Export WAV</button>' +
+        '<button id="soTtExportMp3" style="' + SO_TT_BTN + '">Export MP3</button>');
+    }
+    h += soTtRow('Latency', soTtSlider('soTtLatency', 0, 500, 5, t.latencyMs) +
+      '<span id="soTtLatencyVal" style="min-width:64px;text-align:right;color:#fff;font-weight:600">' + t.latencyMs + ' ms</span>');
+    h += soTtRow('Record',
+      '<button id="soTtArm" aria-pressed="' + t.arm + '" style="' + (t.arm ? SO_TT_BTN_ON : SO_TT_BTN) + '">Arm</button>' +
+      '<button id="soTtCountIn" aria-pressed="' + t.countIn + '" style="' + (t.countIn ? SO_TT_BTN_ON : SO_TT_BTN) + '">Count-in</button>' +
+      '<button id="soTtRecord" style="' + (recording ? SO_TT_BTN_REC : SO_TT_BTN) + '">' + (recording ? 'Stop' : 'Record') + '</button>' +
+      '<button id="soTtLoopSong" aria-pressed="' + t.loopSong + '" style="' + (t.loopSong ? SO_TT_BTN_ON : SO_TT_BTN) + '">Loop with song</button>');
+  }
+  if (isMidi) {
+    const devList = soTtMidi.inputs.length
+      ? soTtMidi.inputs.map(i => soEsc(i.name || 'MIDI device')).join(' · ')
+      : (navigator.requestMIDIAccess ? 'No devices yet' : 'Web MIDI not in this browser (iOS Safari has none)');
+    h += soTtRow('Devices',
+      '<button id="soTtMidiConnect" style="' + (soTtMidi.access ? SO_TT_BTN_ON : SO_TT_BTN) + '">' +
+      (soTtMidi.access ? 'MIDI on' : 'Connect MIDI') + '</button>' +
+      '<span style="font-size:13px;color:#a1a1aa">' + devList + '</span>');
+    h += soTtRow('Channel',
+      '<select id="soTtChannel" style="height:44px;border-radius:12px;background:#18181b;border:1px solid #27272a;color:#d4d4d8;padding:0 8px">' +
+      '<option value="0"' + (!t.channel ? ' selected' : '') + '>All</option>' +
+      Array.from({ length: 16 }, (_, i) => '<option value="' + (i + 1) + '"' + (t.channel === i + 1 ? ' selected' : '') + '>' + (i + 1) + '</option>').join('') +
+      '</select>');
+    h += soTtRow('Velocity',
+      '<select id="soTtVelCurve" style="height:44px;border-radius:12px;background:#18181b;border:1px solid #27272a;color:#d4d4d8;padding:0 8px">' +
+      [['dynamics', 'Dynamics setting'], ['linear', 'Linear'], ['soft', 'Soft'], ['hard', 'Hard'], ['fixed', 'Fixed']]
+        .map(([v, l]) => '<option value="' + v + '"' + (t.velCurve === v ? ' selected' : '') + '>' + l + '</option>').join('') +
+      '</select>');
+    const learnBtn = param => '<button data-tt-learn="' + param + '" style="' +
+      (soTtMidi.learn && soTtMidi.learn.param === param ? SO_TT_BTN_REC : SO_TT_BTN) + '">Learn ' + param + '</button>';
+    h += soTtRow('Map', learnBtn('vol') + learnBtn('pan') + learnBtn('gain') + learnBtn('tempo') +
+      '<span style="font-size:12px;color:#a1a1aa">' +
+      (Object.entries(t.midiMap).map(([cc, p]) => 'CC' + cc + ' ' + p).join(' · ') || 'Tap Learn, twist a knob') + '</span>');
+    if (t.type === 'bluetooth') {
+      h += soTtRow('Latency', soTtSlider('soTtLatency', 0, 500, 5, t.latencyMs) +
+        '<span id="soTtLatencyVal" style="min-width:64px;text-align:right;color:#fff;font-weight:600">' + t.latencyMs + ' ms</span>');
+    }
+    h += soTtRow('Record',
+      '<button id="soTtRecord" aria-pressed="' + t.arm + '" style="' + (t.arm ? SO_TT_BTN_REC : SO_TT_BTN) + '">' +
+      (t.arm ? 'Armed - press Play' : 'Arm record to roll') + '</button>');
+  }
+  h += soTtRow('Volume', soTtSlider('soTtVol', 0, 1, 0.01, t.vol) +
+    '<button id="soTtMute" aria-pressed="' + t.mute + '" style="' + (t.mute ? SO_TT_BTN_ON : SO_TT_BTN) + '">Mute</button>');
+  h += soTtRow('Pan', soTtSlider('soTtPan', -1, 1, 0.01, t.pan));
+  if (t.takes.length) {
+    h += '<div style="font-size:12px;font-weight:700;letter-spacing:.08em;color:#71717a;text-transform:uppercase;margin:14px 0 6px">Takes</div>';
+    h += t.takes.map(tk => {
+      const isKeeper = keeper && tk.id === keeper.id;
+      const playing = soTtPlay && soTtPlay.takeId === tk.id;
+      return '<div style="display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #18181b">' +
+        '<button data-tt-keeper="' + tk.id + '" aria-pressed="' + isKeeper + '" style="min-height:44px;padding:0 12px;border-radius:12px;font-size:13px;font-weight:600;' +
+          (isKeeper ? 'background:#059669;color:#fff;border:1px solid #059669' : 'background:#18181b;color:#a1a1aa;border:1px solid #27272a') + '">' +
+          (isKeeper ? 'Keeper' : 'Use') + '</button>' +
+        '<span style="flex:1;font-size:14px;color:#e4e4e7">' + soEsc(tk.name) +
+          (tk.buffer ? ' · ' + tk.buffer.duration.toFixed(1) + 's' : '') + '</span>' +
+        '<canvas data-tt-wave="' + tk.id + '" width="120" height="28" style="border-radius:6px;background:#09090b"></canvas>' +
+        '<button data-tt-play="' + tk.id + '" style="' + SO_TT_BTN + '">' + (playing ? 'Stop' : 'Play') + '</button>' +
+        '<button data-tt-deltake="' + tk.id + '" aria-label="Delete take" style="' + SO_TT_BTN + ';color:#f87171">Del</button></div>';
+    }).join('');
+  }
+  detail.innerHTML = h;
+  /* take waveforms */
+  detail.querySelectorAll('[data-tt-wave]').forEach(cv => {
+    const tk = t.takes.find(x => x.id === cv.dataset.ttWave);
+    if (!tk || !tk.buffer) return;
+    const peaks = soVbPeaks(tk.buffer, 60);
+    const g = cv.getContext('2d');
+    g.fillStyle = '#34d399';
+    peaks.forEach((p, i) => {
+      const hh = Math.max(1, p * 26);
+      g.fillRect(i * 2, 14 - hh / 2, 1.6, hh);
+    });
+  });
+  /* wire */
+  const on = (sel2, fn) => { const el = detail.querySelector(sel2); if (el) fn(el); };
+  on('#soTtName', el => el.onchange = () => { t.name = el.value.trim() || t.name; soTtRender(); });
+  on('#soTtType', el => el.onchange = () => {
+    soTtInputStop();
+    t.type = el.value;
+    if (t.type === 'bluetooth' && !t.latencyMs) t.latencyMs = 180;
+    soTtRender();
+  });
+  on('#soTtDelete', el => el.onclick = () => {
+    if (soTtInput && soTtInput.trackId === t.id) soTtInputStop();
+    t.takes.forEach(tk => soTtDeleteStoredTake(tk.id));
+    soTt.tracks = soTt.tracks.filter(x => x.id !== t.id);
+    soTt.sel = (soTt.tracks[0] || {}).id || null;
+    soTtRender();
+  });
+  detail.querySelectorAll('[data-tt-btkind]').forEach(b => b.onclick = () => {
+    soTtInputStop(); t.btKind = b.dataset.ttBtkind; soTtRender();
+  });
+  on('#soTtDevice', el => el.onchange = async () => {
+    soTtDeviceIds[t.id] = el.value;
+    const d = soTtDevices.find(x => x.deviceId === el.value);
+    if (d) t.deviceLabel = d.label;
+    if (soTtInput && soTtInput.trackId === t.id) { soTtInputStop(); await soTtInputStart(t); }
+  });
+  on('#soTtEnable', el => el.onclick = async () => {
+    if (inputOn) { soTtInputStop(); soTtRender(); }
+    else await soTtInputStart(t);
+  });
+  detail.querySelectorAll('[data-tt-linech]').forEach(b => b.onclick = async () => {
+    t.lineChannel = Number(b.dataset.ttLinech);
+    if (soTtInput && soTtInput.trackId === t.id) { soTtInputStop(); await soTtInputStart(t); }
+    else soTtRender();
+  });
+  on('#soTtAmp', el => el.onchange = async () => {
+    t.ampModel = el.value;
+    if (soTtInput && soTtInput.trackId === t.id) { soTtInputStop(); await soTtInputStart(t); }
+  });
+  on('#soTtDiDual', el => el.onclick = () => { t.diDual = !t.diDual; soTtRender(); });
+  on('#soTtPedals', el => el.onclick = () => {
+    const b = document.querySelector('[data-tab="plugins"]'); if (b) b.click();
+  });
+  on('#soTtGain', el => el.oninput = () => {
+    t.gain = Number(el.value);
+    const v = $('#soTtGainVal'); if (v) v.textContent = Math.round(t.gain * 100) + '%';
+    if (soTtInput && soTtInput.trackId === t.id) soTtInput.gain.gain.value = t.gain;
+  });
+  on('#soTtMonitor', el => el.onclick = () => {
+    t.monitor = !t.monitor;
+    if (soTtInput && soTtInput.trackId === t.id) soTtInput.monitorGain.gain.value = t.monitor ? t.vol : 0;
+    soTtRender();
+  });
+  on('#soTtBooth', el => el.onclick = () => {
+    const b = document.querySelector('[data-tab="vocal"]'); if (b) b.click();
+  });
+  on('#soTtGate', el => el.oninput = () => {
+    t.gateDb = Number(el.value);
+    const v = $('#soTtGateVal'); if (v) v.textContent = t.gateDb + ' dB';
+  });
+  on('#soTtMarker', el => el.onclick = () => {
+    const at = soTtPlay && soTtPlay.trackId === t.id
+      ? Math.max(0, audioCtx.currentTime - soTtPlay.startedAt) : (keeper && keeper.buffer ? keeper.buffer.duration : 0);
+    t.markers.push({ t: Math.round(at * 10) / 10, label: 'Chapter ' + (t.markers.length + 1) });
+    t.markers.sort((a, b) => a.t - b.t);
+    soTtRender();
+  });
+  on('#soTtTrim', el => el.onclick = () => soTtTrimSilence(t));
+  on('#soTtExportWav', el => el.onclick = () => soTtExport(t, 'wav'));
+  on('#soTtExportMp3', el => el.onclick = () => soTtExport(t, 'mp3'));
+  on('#soTtLatency', el => el.oninput = () => {
+    t.latencyMs = Number(el.value);
+    const v = $('#soTtLatencyVal'); if (v) v.textContent = t.latencyMs + ' ms';
+  });
+  on('#soTtArm', el => el.onclick = () => { t.arm = !t.arm; soTtRender(); });
+  on('#soTtCountIn', el => el.onclick = () => { t.countIn = !t.countIn; soTtRender(); });
+  on('#soTtLoopSong', el => el.onclick = () => { t.loopSong = !t.loopSong; soTtRender(); });
+  on('#soTtRecord', el => el.onclick = () => soTtRecordToggle(t));
+  on('#soTtMidiConnect', el => el.onclick = () => soTtMidiConnect());
+  on('#soTtChannel', el => el.onchange = () => { t.channel = Number(el.value); });
+  on('#soTtVelCurve', el => el.onchange = () => { t.velCurve = el.value; });
+  detail.querySelectorAll('[data-tt-learn]').forEach(b => b.onclick = () => {
+    soTtMidi.learn = { trackId: t.id, param: b.dataset.ttLearn };
+    toast('Twist a knob or hit a pad');
+    soTtRender();
+  });
+  on('#soTtVol', el => el.oninput = () => {
+    t.vol = Number(el.value);
+    if (soTtInput && soTtInput.trackId === t.id && t.monitor) soTtInput.monitorGain.gain.value = t.vol;
+  });
+  on('#soTtMute', el => el.onclick = () => { t.mute = !t.mute; soTtRender(); });
+  on('#soTtPan', el => el.oninput = () => {
+    t.pan = Number(el.value);
+    if (soTtInput && soTtInput.pan) soTtInput.pan.pan.value = t.pan;
+  });
+  detail.querySelectorAll('[data-tt-keeper]').forEach(b => b.onclick = () => { t.keeperId = b.dataset.ttKeeper; soTtRender(); });
+  detail.querySelectorAll('[data-tt-play]').forEach(b => b.onclick = () => {
+    const tk = t.takes.find(x => x.id === b.dataset.ttPlay);
+    if (soTtPlay && soTtPlay.takeId === tk.id) { soTtStopPlay(); soTtRender(); }
+    else soTtPlayTake(t, tk);
+  });
+  detail.querySelectorAll('[data-tt-deltake]').forEach(b => b.onclick = () => {
+    const id = b.dataset.ttDeltake;
+    t.takes = t.takes.filter(x => x.id !== id);
+    if (t.keeperId === id) t.keeperId = (t.takes[t.takes.length - 1] || {}).id || null;
+    soTtDeleteStoredTake(id);
+    soTtRender();
+  });
+}
+function soBuildTracks() {
+  if ($('#tab-tracks')) return;
+  const jamBtn = document.querySelector('[data-tab="jam"]');
+  if (!jamBtn) return;
+  const btn = document.createElement('button');
+  btn.dataset.tab = 'tracks';
+  btn.className = 'tab-btn px-3 h-7 rounded-lg text-[13px] font-medium text-zinc-400 hover:text-zinc-200';
+  btn.textContent = 'Tracks';
+  jamBtn.parentNode.insertBefore(btn, jamBtn);
+  btn.onclick = () => {
+    $$('.tab-btn').forEach(x => x.classList.remove('active', 'bg-zinc-800', 'text-white'));
+    btn.classList.add('active', 'bg-zinc-800', 'text-white');
+    $$('.tab-panel').forEach(p => p.classList.add('hidden'));
+    $('#tab-tracks').classList.remove('hidden');
+    soActiveTab = 'tracks';
+    soRefreshToolbar();
+    soTtRefreshDevices().then(() => soTtRender());
+  };
+  const section = document.createElement('section');
+  section.id = 'tab-tracks';
+  section.className = 'tab-panel absolute inset-0 overflow-auto hidden';
+  section.innerHTML =
+    '<div class="p-3 sm:p-4 max-w-[1100px] mx-auto">' +
+      '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px">' +
+        '<h3 class="font-semibold" style="font-size:17px">Tracks</h3><div style="flex:1"></div>' +
+        Object.entries(SO_TT_TYPES).map(([id, d]) =>
+          '<button data-tt-add="' + id + '" title="' + soEsc(d.hint) + '" style="' + SO_TT_BTN + '">+ ' + d.name + '</button>').join('') +
+      '</div>' +
+      '<div id="soTtState" style="font-size:13px;color:#f59e0b;min-height:18px;margin-bottom:6px"></div>' +
+      '<div id="soTtList"></div>' +
+      '<div id="soTtDetail" style="margin-top:12px;padding:14px;border-radius:16px;background:rgba(9,9,11,.7);border:1px solid #18181b"></div>' +
+    '</div>';
+  document.querySelector('main').appendChild(section);
+  section.querySelectorAll('[data-tt-add]').forEach(b => b.onclick = () => soTtAdd(b.dataset.ttAdd));
+  soTtRender();
+  soTtLoadStored();
+}
+SO.tracks = {
+  add: soTtAdd, state: () => soTt, sel: soTtSel, render: soTtRender,
+  inputStart: soTtInputStart, recordToggle: soTtRecordToggle,
+  midiConnect: soTtMidiConnect, velCurve: soTtVelCurve,
+  serialize: soTtSerialize, load: soTtLoad, loudness: soTtLoudness,
+  trimSilence: soTtTrimSilence, exportTake: soTtExport,
+  input: () => soTtInput, midi: () => soTtMidi,
+};
+
+
 /* ================= Settings — dynamics, display, layout =================
    Kyle, Dec 26 2026: mobile-friendly dynamics (Off / 25 / 50 / 75 / 100%
    velocity, desktop too), a Settings specificity switch to the fine
@@ -9568,7 +10479,7 @@ SO.dynamics = {
 const SO_TAB_LABELS = {
   project: 'Project', seq: 'Sequencer', piano: 'Piano Roll', mixer: 'Mixer',
   plugins: 'Plugins', jam: 'Jam', play: 'Play', fret: 'Fretboard',
-  dj: 'DJ', vocal: 'Vocal', kit: 'Kit', band: 'Band',
+  dj: 'DJ', vocal: 'Vocal', kit: 'Kit', band: 'Band', tracks: 'Tracks',
 };
 function soTabButtons() {
   return [...document.querySelectorAll('header nav .tab-btn[data-tab]')];
@@ -9794,6 +10705,7 @@ soBuildLittleHands();
 soBuildTapTempo();
 soBuildScope();
 soBuildTimeline();
+soBuildTracks();
 soBuildSettings();
 renderSampleList();
 soJamInit();
