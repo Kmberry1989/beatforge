@@ -4347,12 +4347,28 @@ const SO_TUNINGS = {
   'Open G': [38, 43, 50, 55, 59, 62],
   'DADGAD': [38, 45, 50, 55, 57, 62],
 };
-/* shapes low string first; -1 muted, 0 open */
+/* shapes per instrument, string order as SO_FRET_INSTRUMENTS; -1 muted, 0 open.
+   Ukulele fingerings are real G-C-E-A shapes; bass shapes are root-position
+   triad/arpeggio patterns (root, fifth, octave, third) on E-A-D-G. */
 const SO_CHORD_SHAPES = {
-  'G': [3, 2, 0, 0, 0, 3], 'C': [-1, 3, 2, 0, 1, 0], 'D': [-1, -1, 0, 2, 3, 2],
-  'Em': [0, 2, 2, 0, 0, 0], 'Am': [-1, 0, 2, 2, 1, 0], 'E': [0, 2, 2, 1, 0, 0],
-  'A': [-1, 0, 2, 2, 2, 0], 'Dm': [-1, -1, 0, 2, 3, 1], 'G7': [3, 2, 0, 0, 0, 1],
-  'Cadd9': [-1, 3, 2, 0, 3, 3], 'F barre': [1, 3, 3, 2, 1, 1], 'Bm barre': [-1, 2, 4, 4, 3, 2],
+  guitar: {
+    'G': [3, 2, 0, 0, 0, 3], 'C': [-1, 3, 2, 0, 1, 0], 'D': [-1, -1, 0, 2, 3, 2],
+    'Em': [0, 2, 2, 0, 0, 0], 'Am': [-1, 0, 2, 2, 1, 0], 'E': [0, 2, 2, 1, 0, 0],
+    'A': [-1, 0, 2, 2, 2, 0], 'Dm': [-1, -1, 0, 2, 3, 1], 'G7': [3, 2, 0, 0, 0, 1],
+    'Cadd9': [-1, 3, 2, 0, 3, 3], 'F barre': [1, 3, 3, 2, 1, 1], 'Bm barre': [-1, 2, 4, 4, 3, 2],
+  },
+  ukulele: {
+    'G': [0, 2, 3, 2], 'C': [0, 0, 0, 3], 'D': [2, 2, 2, 0],
+    'Em': [0, 4, 3, 2], 'Am': [2, 0, 0, 0], 'E': [1, 4, 0, 2],
+    'A': [2, 1, 0, 0], 'Dm': [2, 2, 1, 0], 'G7': [0, 2, 1, 2],
+    'Cadd9': [0, 2, 0, 3], 'F barre': [5, 5, 5, 3], 'Bm barre': [4, 2, 2, 2],
+  },
+  bass: {
+    'G': [3, 5, 5, 4], 'C': [-1, 3, 2, 0], 'D': [-1, 5, 4, 2],
+    'Em': [0, 2, 2, 0], 'Am': [5, 7, 7, 5], 'E': [0, 2, 2, 1],
+    'A': [5, 7, 7, 6], 'Dm': [-1, 5, 3, 2], 'G7': [3, 5, 3, 4],
+    'Cadd9': [0, 3, 0, 0], 'F': [1, 3, 3, 2], 'Bm': [7, 9, 9, 7],
+  },
 };
 let soFret = { instrument: 'guitar', tuning: 'Standard', capo: 0, voice: 'steel', shape: [3, 2, 0, 0, 0, 3], record: false };
 try { Object.assign(soFret, JSON.parse(localStorage.getItem('so-fretboard') || '{}')); } catch (e) {}
@@ -4371,11 +4387,68 @@ function soFretPitches() {
     return open[i] + Math.max(f, soFret.capo);
   });
 }
+/* Apply a chord preset for the current instrument. Guitar shapes are
+   fingered for standard tuning; in an alternate tuning each string's fret
+   moves by the tuning offset so the preset still sounds the named chord
+   (all listed tunings tune down or stay, so no fret goes negative).
+   Capo then transposes the whole shape up. */
+function soApplyShape(name) {
+  const shapes = SO_CHORD_SHAPES[soFret.instrument];
+  if (!shapes || !shapes[name]) return false;
+  let shape = shapes[name].slice();
+  if (soFret.instrument === 'guitar' && SO_TUNINGS[soFret.tuning]) {
+    const std = SO_FRET_INSTRUMENTS.guitar.strings, alt = SO_TUNINGS[soFret.tuning];
+    shape = shape.map((f, i) => f < 0 ? -1 : f + (std[i] - alt[i]));
+  }
+  soFret.shape = shape.map(f => f > 0 ? f + soFret.capo : f);
+  soFretPersist(); soFretRender();
+  return true;
+}
+/* Move the whole shape up/down the neck by semitones. Every sounding
+   string moves together (open strings fret at the new position); shifting
+   down stops at the nut/capo instead of warping the shape. */
+function soShiftFret(d) {
+  const capo = soFret.capo;
+  const eff = soFret.shape.map(f => f < 0 ? null : Math.max(f, capo));
+  if (d < 0 && eff.some(e => e !== null && e + d < capo)) {
+    toast(capo > 0 ? 'At capo' : 'At the nut');
+    return false;
+  }
+  soFret.shape = eff.map(e => e === null ? -1 : (e + d > capo ? e + d : 0));
+  soFretPersist(); soFretRender();
+  return true;
+}
+/* Shape buttons always match the selected instrument. */
+function soFretShapeRow() {
+  const shapeRow = $('#soShapeRow');
+  if (!shapeRow) return;
+  shapeRow.innerHTML = '';
+  Object.keys(SO_CHORD_SHAPES[soFret.instrument] || {}).forEach(name => {
+    const b = document.createElement('button');
+    b.className = 'h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs';
+    b.textContent = name;
+    b.dataset.shape = name;
+    b.onclick = () => soApplyShape(name);
+    shapeRow.appendChild(b);
+  });
+  [['Shift −', -1], ['Shift +', 1]].forEach(([label, d]) => {
+    const b = document.createElement('button');
+    b.className = 'h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs';
+    b.textContent = label;
+    b.dataset.shift = d;
+    b.onclick = () => soShiftFret(d);
+    shapeRow.appendChild(b);
+  });
+  const tuningSel = $('#soFretTuning');
+  if (tuningSel) tuningSel.style.display = soFret.instrument === 'guitar' ? '' : 'none';
+}
 function soChordName(pitches) {
   const notes = pitches.filter(p => p !== null);
   if (notes.length < 2) return notes.length ? soPlayNoteName(notes[0]) : '—';
   const pcs = [...new Set(notes.map(p => ((p % 12) + 12) % 12))];
-  const bassPc = ((notes[0] % 12) + 12) % 12;
+  /* lowest sounding pitch names the bass note (ukulele tuning is reentrant,
+     so the first string is not the lowest) */
+  const bassPc = ((Math.min(...notes) % 12) + 12) % 12;
   const templates = [
     ['', [0, 4, 7]], ['m', [0, 3, 7]], ['7', [0, 4, 7, 10]], ['maj7', [0, 4, 7, 11]],
     ['m7', [0, 3, 7, 10]], ['dim', [0, 3, 6]], ['aug', [0, 4, 8]], ['sus4', [0, 5, 7]],
@@ -4498,7 +4571,7 @@ function soBuildFretboard() {
     soFret.instrument = e.target.value;
     const n = SO_FRET_INSTRUMENTS[soFret.instrument].strings.length;
     soFret.shape = new Array(n).fill(0);
-    soFretPersist(); soFretRender(); soHoleDraw();
+    soFretPersist(); soFretShapeRow(); soFretRender(); soHoleDraw();
   };
   $('#soFretTuning').onchange = e => { soFret.tuning = e.target.value; soFretPersist(); soFretRender(); };
   $('#soFretVoice').onchange = e => { soFret.voice = e.target.value; soFretPersist(); };
@@ -4512,29 +4585,7 @@ function soBuildFretboard() {
     soFretPersist();
   };
   if (soFret.record) $('#soFretRecord').click(), soFret.record = true;
-  const shapeRow = $('#soShapeRow');
-  Object.keys(SO_CHORD_SHAPES).forEach(name => {
-    const b = document.createElement('button');
-    b.className = 'h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs';
-    b.textContent = name;
-    b.dataset.shape = name;
-    b.onclick = () => {
-      if (soFret.instrument !== 'guitar') { toast('Guitar shapes'); return; }
-      soFret.shape = SO_CHORD_SHAPES[name].map(f => f > 0 ? f + soFret.capo : f);
-      soFretPersist(); soFretRender();
-    };
-    shapeRow.appendChild(b);
-  });
-  [['Shift −', -1], ['Shift +', 1]].forEach(([label, d]) => {
-    const b = document.createElement('button');
-    b.className = 'h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs';
-    b.textContent = label;
-    b.onclick = () => {
-      soFret.shape = soFret.shape.map(f => f < 0 ? -1 : Math.max(soFret.capo, f + d === 0 ? soFret.capo : f + d));
-      soFretPersist(); soFretRender();
-    };
-    shapeRow.appendChild(b);
-  });
+  soFretShapeRow();
   soHoleInit();
   soFretRender();
 }
@@ -4704,6 +4755,10 @@ SO.chordName = () => soChordName(soFretPitches());
 SO.strumLog = () => soStrumLog.slice();
 SO.setFretShape = shape => { soFret.shape = shape.slice(); soFretRender(); };
 SO.setCapo = c => { soFret.capo = c; soFretRender(); };
+SO.fretShapes = () => JSON.parse(JSON.stringify(SO_CHORD_SHAPES));
+SO.applyShape = soApplyShape;
+SO.shiftFret = soShiftFret;
+SO.fretState = () => JSON.parse(JSON.stringify(soFret));
 /* ================= 13. DJ decks — mixing / scratching / effects =================
    Two decks (A/B) in their own tab. Load audio files, Samples-panel
    samples/takes, or a captured 1-bar loop of the playing project.
