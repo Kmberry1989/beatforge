@@ -11555,6 +11555,355 @@ SO.guitarist = {
 };
 
 
+/* ================= 21. Tuner + Metronome =================
+   Standalone tools: tuner (mic, big note, cents, string mode,
+   A440 adjust, in-tune lock) and metronome (BPM/time-sig aware,
+   accent, subdivisions, count-in, sounds, visual flash).
+   Metronome is local only in Jam. */
+const SO_TUNER_TUNINGS = {
+  guitar: { name: 'Guitar', strings: [40, 45, 50, 55, 59, 64] },
+  bass:   { name: 'Bass',   strings: [28, 33, 38, 43] },
+  ukulele:{ name: 'Ukulele',strings: [67, 60, 64, 69] },
+};
+let soTuner = { open: false, instrument: 'guitar', stringIdx: -1, a440: 440, freq: 0, lock: false };
+let soTunerInput = null;
+let soMetro = { on: false, subdiv: 1, sound: 'click', vol: 0.7, countInBars: 1, flash: true };
+try {
+  const saved = JSON.parse(localStorage.getItem('so-metro') || 'null');
+  if (saved) soMetro = Object.assign(soMetro, saved, { on: false });
+  const t = JSON.parse(localStorage.getItem('so-tuner') || 'null');
+  if (t) soTuner = Object.assign(soTuner, t, { open: false, freq: 0, lock: false });
+} catch (e) {}
+function soMetroPersist() {
+  try { localStorage.setItem('so-metro', JSON.stringify(soMetro)); } catch (e) {}
+  try { localStorage.setItem('so-tuner', JSON.stringify(
+    { instrument: soTuner.instrument, a440: soTuner.a440 })); } catch (e) {}
+}
+function soTunerNote(freq) {
+  if (!freq) return null;
+  const midi = 69 + 12 * Math.log2(freq / soTuner.a440);
+  const near = Math.round(midi);
+  return { midi: near, cents: Math.round((midi - near) * 100), name: soPlayNoteName(near) };
+}
+function soTunerStringTarget(freq) {
+  const strings = SO_TUNER_TUNINGS[soTuner.instrument].strings;
+  if (soTuner.stringIdx >= 0) return soTuner.stringIdx;
+  if (!freq) return -1;
+  const midi = 69 + 12 * Math.log2(freq / soTuner.a440);
+  let best = 0, bd = 1e9;
+  strings.forEach((s, i) => { const d = Math.abs(s - midi); if (d < bd) { bd = d; best = i; } });
+  return best;
+}
+async function soTunerStart() {
+  if (soTunerInput) return true;
+  await initAudio();
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  } catch (e) {
+    const el = $('#soTunerState');
+    if (el) el.textContent = 'Mic blocked. Allow access, then tap Start.';
+    return false;
+  }
+  const src = audioCtx.createMediaStreamSource(stream);
+  const analyser = audioCtx.createAnalyser(); analyser.fftSize = 4096;
+  src.connect(analyser);
+  const buf = new Float32Array(4096);
+  const timer = setInterval(() => {
+    analyser.getFloatTimeDomainData(buf);
+    const f = soDetectPitch(buf, audioCtx.sampleRate);
+    soTuner.freq = f || 0;
+    soTunerRender();
+  }, 70);
+  soTunerInput = { stream, src, analyser, timer };
+  soTunerRender();
+  return true;
+}
+function soTunerStop() {
+  if (!soTunerInput) return;
+  clearInterval(soTunerInput.timer);
+  soTunerInput.stream.getTracks().forEach(t => t.stop());
+  try { soTunerInput.src.disconnect(); } catch (e) {}
+  soTunerInput = null;
+  soTuner.freq = 0;
+}
+function soTunerRender() {
+  const host = $('#soTunerBody');
+  if (!host || !soTuner.open) return;
+  const note = soTunerNote(soTuner.freq);
+  const targetIdx = soTunerStringTarget(soTuner.freq);
+  const strings = SO_TUNER_TUNINGS[soTuner.instrument].strings;
+  const targetMidi = targetIdx >= 0 ? strings[targetIdx] : null;
+  const centsToTarget = (note && targetMidi != null)
+    ? Math.round((69 + 12 * Math.log2(soTuner.freq / soTuner.a440) - targetMidi) * 100) : null;
+  const inTune = centsToTarget != null && Math.abs(centsToTarget) <= 5;
+  soTuner.lock = inTune;
+  host.innerHTML =
+    '<div style="text-align:center;padding:8px 0">' +
+      '<div id="soTunerNote" style="font-size:72px;font-weight:800;line-height:1;color:' +
+        (inTune ? '#34d399' : '#fff') + '">' + (note ? note.name : '-') + '</div>' +
+      '<div style="font-size:15px;color:#a1a1aa;margin-top:6px">' +
+        (note ? Math.round(soTuner.freq) + ' Hz · ' + (centsToTarget >= 0 ? '+' : '') + centsToTarget + ' cents' +
+          (inTune ? ' · in tune' : centsToTarget > 5 ? ' · sharp, tune down' : ' · flat, tune up')
+          : 'Play a string') + '</div>' +
+      '<div style="position:relative;height:22px;border-radius:11px;background:#18181b;border:1px solid #27272a;margin:16px 4px;overflow:hidden">' +
+        '<div style="position:absolute;left:50%;top:0;bottom:0;width:2px;background:#34d399"></div>' +
+        (centsToTarget != null
+          ? '<div id="soTunerNeedle" style="position:absolute;top:2px;bottom:2px;width:10px;border-radius:5px;background:' +
+            (inTune ? '#34d399' : '#fbbf24') + ';left:calc(' + soClamp(50 + centsToTarget / 2, 2, 98) + '% - 5px)"></div>'
+          : '') +
+      '</div>' +
+    '</div>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin:10px 0">' +
+      Object.entries(SO_TUNER_TUNINGS).map(([id, t]) =>
+        '<button data-tuner-inst="' + id + '" style="' + (soTuner.instrument === id ? SO_TT_BTN_ON : SO_TT_BTN) + '">' + t.name + '</button>').join('') +
+    '</div>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin:10px 0">' +
+      strings.map((s, i) =>
+        '<button data-tuner-string="' + i + '" aria-pressed="' + (targetIdx === i) + '" style="min-width:56px;min-height:56px;border-radius:14px;font-size:16px;font-weight:700;' +
+        (targetIdx === i ? 'background:#059669;color:#fff;border:2px solid #34d399' : 'background:#18181b;color:#d4d4d8;border:1px solid #27272a') + '">' +
+        soPlayNoteName(s) + '</button>').join('') +
+      '<button data-tuner-string="-1" style="' + (soTuner.stringIdx === -1 ? SO_TT_BTN_ON : SO_TT_BTN) + '">Auto</button>' +
+    '</div>' +
+    '<div style="display:flex;align-items:center;gap:8px;justify-content:center;margin:12px 0">' +
+      '<span style="font-size:13px;color:#a1a1aa">A reference</span>' +
+      '<button id="soTunerAminus" style="' + SO_TT_BTN + '">-</button>' +
+      '<span id="soTunerA" style="font-size:16px;font-weight:700;color:#fff;min-width:64px;text-align:center">' + soTuner.a440 + ' Hz</span>' +
+      '<button id="soTunerAplus" style="' + SO_TT_BTN + '">+</button>' +
+    '</div>' +
+    '<div style="text-align:center;margin:12px 0">' +
+      '<button id="soTunerStart" style="' + (soTunerInput ? SO_TT_BTN_ON : SO_TT_BTN) + '">' +
+      (soTunerInput ? 'Listening' : 'Start tuner') + '</button>' +
+      '<div id="soTunerState" style="font-size:13px;color:#f59e0b;margin-top:8px"></div>' +
+    '</div>';
+  host.querySelectorAll('[data-tuner-inst]').forEach(b => b.onclick = () => {
+    soTuner.instrument = b.dataset.tunerInst; soTuner.stringIdx = -1;
+    soMetroPersist(); soTunerRender();
+  });
+  host.querySelectorAll('[data-tuner-string]').forEach(b => b.onclick = () => {
+    soTuner.stringIdx = Number(b.dataset.tunerString);
+    soTunerRender();
+  });
+  const am = host.querySelector('#soTunerAminus'), ap = host.querySelector('#soTunerAplus');
+  if (am) am.onclick = () => { soTuner.a440 = Math.max(415, soTuner.a440 - 1); soMetroPersist(); soTunerRender(); };
+  if (ap) ap.onclick = () => { soTuner.a440 = Math.min(466, soTuner.a440 + 1); soMetroPersist(); soTunerRender(); };
+  const st = host.querySelector('#soTunerStart');
+  if (st) st.onclick = async () => {
+    if (soTunerInput) { soTunerStop(); soTunerRender(); } else await soTunerStart();
+  };
+}
+function soTunerOpen() {
+  soTuner.open = true;
+  let ov = $('#soTunerOverlay');
+  if (!ov) {
+    ov = document.createElement('div');
+    ov.id = 'soTunerOverlay';
+    ov.style.cssText = 'position:fixed;inset:0;z-index:96;background:rgba(0,0,0,.7);display:none;align-items:flex-end;justify-content:center';
+    ov.innerHTML =
+      '<div role="dialog" aria-label="Tuner" style="background:#09090b;border:1px solid #27272a;border-bottom:none;border-radius:20px 20px 0 0;width:100%;max-width:520px;max-height:92dvh;overflow-y:auto;padding:16px">' +
+        '<div style="display:flex;align-items:center;gap:8px">' +
+          '<div style="font-size:18px;font-weight:700;color:#fff;flex:1">Tuner</div>' +
+          '<button id="soTunerClose" style="' + SO_TT_BTN + '">Done</button></div>' +
+        '<div id="soTunerBody"></div></div>';
+    document.body.appendChild(ov);
+    ov.querySelector('#soTunerClose').onclick = () => {
+      soTuner.open = false; ov.style.display = 'none'; soTunerStop();
+    };
+    ov.addEventListener('click', e => {
+      if (e.target === ov) { soTuner.open = false; ov.style.display = 'none'; soTunerStop(); }
+    });
+  }
+  ov.style.display = 'flex';
+  soTunerRender();
+  soTunerStart();
+}
+
+/* ---------- metronome ---------- */
+let soMetroTimer = null, soMetroNext = 0, soMetroBeat = 0, soMetroLog = [];
+function soMetroClick(time, accent, sub) {
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  if (soMetro.sound === 'wood') { o.type = 'sine'; o.frequency.value = accent ? 880 : 660; }
+  else if (soMetro.sound === 'beep') { o.type = 'sine'; o.frequency.value = accent ? 1320 : 990; }
+  else { o.type = 'triangle'; o.frequency.value = accent ? 1560 : 1040; }
+  const peak = soMetro.vol * (accent ? 0.3 : sub ? 0.08 : 0.18);
+  g.gain.setValueAtTime(peak, time);
+  g.gain.exponentialRampToValueAtTime(0.001, time + (soMetro.sound === 'wood' ? 0.09 : 0.06));
+  o.connect(g); g.connect(masterGain);
+  o.start(time); o.stop(time + 0.12);
+  soMetroLog.push({ time, accent: !!accent, sub: !!sub, beat: soMetroBeat });
+  if (soMetroLog.length > 256) soMetroLog.shift();
+  if (soMetro.flash) {
+    const delay = Math.max(0, (time - audioCtx.currentTime) * 1000);
+    setTimeout(() => {
+      const el = $('#soMetroFab');
+      if (el) {
+        el.style.background = accent ? '#059669' : '#27272a';
+        setTimeout(() => { el.style.background = soMetro.on ? '#065f46' : '#18181b'; }, 90);
+      }
+      const gf = $('#soGtMetroFlash');
+      if (gf) { gf.style.background = accent ? '#34d399' : '#3f3f46';
+        setTimeout(() => { gf.style.background = '#18181b'; }, 90); }
+    }, delay);
+  }
+}
+function soMetroSchedule() {
+  if (!soMetro.on || !audioCtx) return;
+  const beatDur = 60 / bpm;
+  const beatsPerBar = timeSig || 4;
+  while (soMetroNext < audioCtx.currentTime + 0.15) {
+    const beatInBar = ((soMetroBeat % beatsPerBar) + beatsPerBar) % beatsPerBar;
+    soMetroClick(soMetroNext, beatInBar === 0, false);
+    const sub = soMetro.subdiv;
+    if (sub > 1) {
+      for (let i = 1; i < sub; i++) soMetroClick(soMetroNext + beatDur * i / sub, false, true);
+    }
+    soMetroNext += beatDur;
+    soMetroBeat++;
+  }
+}
+async function soMetroToggle(on) {
+  soMetro.on = on != null ? !!on : !soMetro.on;
+  if (soMetro.on) {
+    await initAudio();
+    soMetroBeat = 0;
+    /* align to transport when playing: next beat boundary */
+    if (isPlaying) {
+      const stepDur = 60 / bpm / 4;
+      const stepsToBeat = (4 - (currentStep % 4)) % 4;
+      soMetroNext = audioCtx.currentTime + Math.max(0.03, stepsToBeat * stepDur);
+      soMetroBeat = Math.ceil(currentStep / 4);
+    } else {
+      soMetroNext = audioCtx.currentTime + 0.06;
+    }
+    soMetroLog = [];
+    soMetroSchedule();
+    soMetroTimer = setInterval(soMetroSchedule, 40);
+  } else if (soMetroTimer) {
+    clearInterval(soMetroTimer);
+    soMetroTimer = null;
+  }
+  const fab = $('#soMetroFab');
+  if (fab) {
+    fab.setAttribute('aria-pressed', String(soMetro.on));
+    fab.style.background = soMetro.on ? '#065f46' : '#18181b';
+    fab.textContent = soMetro.on ? 'Click on' : 'Click';
+  }
+  soMetroRender();
+  return soMetro.on;
+}
+async function soMetroCountIn(bars) {
+  await initAudio();
+  bars = bars || soMetro.countInBars || 1;
+  const beatDur = 60 / bpm, beatsPerBar = timeSig || 4;
+  const start = audioCtx.currentTime + 0.06;
+  for (let b = 0; b < bars * beatsPerBar; b++) {
+    soMetroClick(start + b * beatDur, b % beatsPerBar === 0, false);
+  }
+  return bars * beatsPerBar * beatDur;
+}
+function soMetroRender() {
+  const host = $('#soMetroBody');
+  if (!host) return;
+  const seg = (attr, val, label, on) =>
+    '<button data-metro-' + attr + '="' + val + '" aria-pressed="' + on + '" style="flex:1;min-height:48px;border-radius:12px;font-size:14px;font-weight:600;' +
+    (on ? 'background:#059669;color:#fff;border:1px solid #059669' : 'background:#18181b;color:#d4d4d8;border:1px solid #27272a') + '">' + label + '</button>';
+  host.innerHTML =
+    '<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">' +
+      '<button id="soMetroToggle" aria-pressed="' + soMetro.on + '" style="flex:1;min-height:56px;border-radius:14px;font-size:16px;font-weight:700;' +
+        (soMetro.on ? 'background:#059669;color:#fff;border:1px solid #059669' : 'background:#18181b;color:#fff;border:1px solid #27272a') + '">' +
+        (soMetro.on ? 'Metronome on' : 'Metronome off') + '</button>' +
+      '<span style="font-size:15px;color:#d4d4d8">' + bpm + ' BPM · ' + (timeSig || 4) + '/4</span>' +
+    '</div>' +
+    '<div style="font-size:12px;color:#71717a;margin:12px 0 6px">Subdivision</div>' +
+    '<div style="display:flex;gap:6px">' +
+      seg('subdiv', 1, 'Quarter', soMetro.subdiv === 1) +
+      seg('subdiv', 2, '8ths', soMetro.subdiv === 2) +
+      seg('subdiv', 4, '16ths', soMetro.subdiv === 4) +
+      seg('subdiv', 3, 'Triplets', soMetro.subdiv === 3) +
+    '</div>' +
+    '<div style="font-size:12px;color:#71717a;margin:12px 0 6px">Sound</div>' +
+    '<div style="display:flex;gap:6px">' +
+      seg('sound', 'click', 'Click', soMetro.sound === 'click') +
+      seg('sound', 'wood', 'Woodblock', soMetro.sound === 'wood') +
+      seg('sound', 'beep', 'Beep', soMetro.sound === 'beep') +
+    '</div>' +
+    '<div style="display:flex;align-items:center;gap:8px;margin:14px 0">' +
+      '<span style="min-width:76px;font-size:13px;color:#a1a1aa">Volume</span>' +
+      '<input id="soMetroVol" type="range" min="0" max="1" step="0.01" value="' + soMetro.vol + '" style="flex:1;height:44px;accent-color:#059669">' +
+    '</div>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">' +
+      '<span style="font-size:13px;color:#a1a1aa">Count-in bars</span>' +
+      [0, 1, 2].map(n => '<button data-metro-countin="' + n + '" aria-pressed="' + (soMetro.countInBars === n) + '" style="min-width:48px;min-height:48px;border-radius:12px;font-weight:700;' +
+        (soMetro.countInBars === n ? 'background:#059669;color:#fff;border:1px solid #059669' : 'background:#18181b;color:#d4d4d8;border:1px solid #27272a') + '">' + n + '</button>').join('') +
+      '<button id="soMetroCountInGo" style="' + SO_TT_BTN + '">Play count-in</button>' +
+      '<button id="soMetroFlashTgl" aria-pressed="' + soMetro.flash + '" style="' + (soMetro.flash ? SO_TT_BTN_ON : SO_TT_BTN) + '">Flash</button>' +
+    '</div>' +
+    '<div style="font-size:12px;color:#71717a;margin-top:10px">Accent on beat 1. In Jam the click stays on this device.</div>';
+  host.querySelector('#soMetroToggle').onclick = () => soMetroToggle();
+  host.querySelectorAll('[data-metro-subdiv]').forEach(b => b.onclick = () => {
+    soMetro.subdiv = Number(b.dataset.metroSubdiv); soMetroPersist(); soMetroRender();
+  });
+  host.querySelectorAll('[data-metro-sound]').forEach(b => b.onclick = () => {
+    soMetro.sound = b.dataset.metroSound; soMetroPersist(); soMetroRender();
+  });
+  host.querySelector('#soMetroVol').oninput = e => { soMetro.vol = Number(e.target.value); soMetroPersist(); };
+  host.querySelectorAll('[data-metro-countin]').forEach(b => b.onclick = () => {
+    soMetro.countInBars = Number(b.dataset.metroCountin); soMetroPersist(); soMetroRender();
+  });
+  host.querySelector('#soMetroCountInGo').onclick = () => soMetroCountIn();
+  host.querySelector('#soMetroFlashTgl').onclick = () => {
+    soMetro.flash = !soMetro.flash; soMetroPersist(); soMetroRender();
+  };
+}
+function soMetroOpen() {
+  let ov = $('#soMetroOverlay');
+  if (!ov) {
+    ov = document.createElement('div');
+    ov.id = 'soMetroOverlay';
+    ov.style.cssText = 'position:fixed;inset:0;z-index:96;background:rgba(0,0,0,.7);display:none;align-items:flex-end;justify-content:center';
+    ov.innerHTML =
+      '<div role="dialog" aria-label="Metronome" style="background:#09090b;border:1px solid #27272a;border-bottom:none;border-radius:20px 20px 0 0;width:100%;max-width:520px;max-height:92dvh;overflow-y:auto;padding:16px">' +
+        '<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">' +
+          '<div style="font-size:18px;font-weight:700;color:#fff;flex:1">Metronome</div>' +
+          '<button id="soMetroClose" style="' + SO_TT_BTN + '">Done</button></div>' +
+        '<div id="soMetroBody"></div></div>';
+    document.body.appendChild(ov);
+    ov.querySelector('#soMetroClose').onclick = () => { ov.style.display = 'none'; };
+    ov.addEventListener('click', e => { if (e.target === ov) ov.style.display = 'none'; });
+  }
+  ov.style.display = 'flex';
+  soMetroRender();
+}
+function soBuildTunerMetro() {
+  if ($('#soMetroFab')) return;
+  const wrap = document.createElement('div');
+  wrap.style.cssText = 'position:fixed;right:12px;bottom:calc(132px + env(safe-area-inset-bottom));z-index:80;display:flex;flex-direction:column;gap:8px;align-items:flex-end';
+  wrap.innerHTML =
+    '<button id="soTunerFab" style="height:48px;padding:0 16px;border-radius:14px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:14px;font-weight:700;box-shadow:0 4px 16px rgba(0,0,0,.5)">Tuner</button>' +
+    '<button id="soMetroFab" aria-pressed="false" style="height:48px;padding:0 16px;border-radius:14px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:14px;font-weight:700;box-shadow:0 4px 16px rgba(0,0,0,.5)">Click</button>';
+  document.body.appendChild(wrap);
+  wrap.querySelector('#soTunerFab').onclick = soTunerOpen;
+  let pressTimer = null, longPressed = false;
+  const fab = wrap.querySelector('#soMetroFab');
+  fab.addEventListener('pointerdown', () => {
+    longPressed = false;
+    pressTimer = setTimeout(() => { longPressed = true; soMetroOpen(); }, 450);
+  });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach(ev =>
+    fab.addEventListener(ev, () => clearTimeout(pressTimer)));
+  fab.addEventListener('click', () => { if (!longPressed) soMetroToggle(); });
+  /* Guitarist metronome delegates to the shared engine */
+  soGtMetroToggle = function () {
+    soMetroToggle().then(on => { soGt.metro = on; soGtRender(); });
+  };
+}
+SO.tuner = { open: soTunerOpen, start: soTunerStart, note: soTunerNote,
+  state: () => soTuner, stringTarget: soTunerStringTarget };
+SO.metronome = { toggle: soMetroToggle, open: soMetroOpen, countIn: soMetroCountIn,
+  state: () => soMetro, log: () => soMetroLog.slice() };
+
+
 /* ================= Settings — dynamics, display, layout =================
    Kyle, Dec 26 2026: mobile-friendly dynamics (Off / 25 / 50 / 75 / 100%
    velocity, desktop too), a Settings specificity switch to the fine
@@ -11852,6 +12201,7 @@ soBuildTracks();
 soBuildBeatbox();
 soBuildLibrary();
 soBuildGuitarist();
+soBuildTunerMetro();
 soBuildSettings();
 renderSampleList();
 soJamInit();
