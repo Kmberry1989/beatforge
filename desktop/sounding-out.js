@@ -401,7 +401,7 @@ function soDriveCurve(amount) {
 
 /* Render one voice note into dest. Works on a live AudioContext and on an
    OfflineAudioContext (verification renders through this exact path). */
-function soRenderVoice(ctx, dest, voice, freq, time, vel, dur) {
+function soRenderVoice(ctx, dest, voice, freq, time, vel, dur, bendCents) {
   const peak = Math.max(0.001, vel * (voice.gain ?? 0.3));
   const atk = voice.atk ?? 0.01, rel = voice.rel ?? 0.2;
   const fixed = voice.fixed || 0;
@@ -474,6 +474,10 @@ function soRenderVoice(ctx, dest, voice, freq, time, vel, dur) {
       osc.frequency.exponentialRampToValueAtTime(f, time + voice.pitch[1]);
     } else osc.frequency.setValueAtTime(f, time);
     osc.detune.value = detune || 0;
+    if (bendCents && bendCents.length) {
+      osc.detune.setValueAtTime((detune || 0) + bendCents[0][1], time);
+      for (let i = 1; i < bendCents.length; i++) osc.detune.linearRampToValueAtTime((detune || 0) + bendCents[i][1], time + bendCents[i][0]);
+    }
     if (vibGain) vibGain.connect(osc.detune);
     const og = ctx.createGain(); og.gain.value = g / oscGainSum;
     osc.connect(og); og.connect(env);
@@ -481,6 +485,10 @@ function soRenderVoice(ctx, dest, voice, freq, time, vel, dur) {
     oscs.push(osc); nodes.push(og);
     if (voice.fm) {
       const mod = ctx.createOscillator(); mod.frequency.value = f * voice.fm[0];
+      if (bendCents && bendCents.length) {
+        mod.detune.setValueAtTime(bendCents[0][1], time);
+        for (let i = 1; i < bendCents.length; i++) mod.detune.linearRampToValueAtTime(bendCents[i][1], time + bendCents[i][0]);
+      }
       const modGain = ctx.createGain();
       modGain.gain.setValueAtTime(voice.fm[1] * f, time);
       modGain.gain.exponentialRampToValueAtTime(0.001, time + voice.fm[2]);
@@ -580,15 +588,37 @@ playSynthNote = function (trackId, noteIdx, time, vel, lenSteps = 1) {
     g.gain.linearRampToValueAtTime(gv, time + 0.01);
     g.gain.setValueAtTime(gv, time + Math.max(0.02, dur - 0.05));
     g.gain.exponentialRampToValueAtTime(0.001, time + dur);
+    const bendS = (typeof soBendCurveFor === 'function') ? soBendCurveFor(trackId, lenSteps) : null;
+    if (bendS && src.detune) {
+      src.detune.setValueAtTime(bendS[0][1], time);
+      for (let i = 1; i < bendS.length; i++) src.detune.linearRampToValueAtTime(bendS[i][1], time + bendS[i][0]);
+    }
     src.connect(g).connect(tracks[trackId].input);
     src.start(time, off, Math.min(len, dur * rate));
     return;
   }
   const voiceId = soTrackVoices[trackId];
+  const bend = (typeof soBendCurveFor === 'function') ? soBendCurveFor(trackId, lenSteps) : null;
   if (voiceId && voiceId !== SO_TRACK_DEFAULT_VOICE[trackId] && SO_VOICE_BY_ID[voiceId] && tracks[trackId] && audioCtx) {
     const freq = 440 * Math.pow(2, (60 + noteIdx - 69) / 12);
     const dur = Math.max(0.1, (60 / bpm / 4) * lenSteps);
-    soRegisterVoice(trackId, soRenderVoice(audioCtx, tracks[trackId].input, SO_VOICE_BY_ID[voiceId], freq, time, vel, dur));
+    soRegisterVoice(trackId, soRenderVoice(audioCtx, tracks[trackId].input, SO_VOICE_BY_ID[voiceId], freq, time, vel, dur, bend));
+    return;
+  }
+  if (bend && audioCtx) {
+    /* Classic host voice + bend: capture the oscillators the host creates
+       for this note and ride their detune along the curve. Sound stays the
+       exact host render, just bent. */
+    const captured = [];
+    const origCreate = audioCtx.createOscillator.bind(audioCtx);
+    audioCtx.createOscillator = function () { const o = origCreate(); captured.push(o); return o; };
+    try { _soPlaySynthNote(trackId, noteIdx, time, vel, lenSteps); }
+    finally { audioCtx.createOscillator = origCreate; }
+    captured.forEach(o => {
+      const base = o.detune.value || 0;
+      o.detune.setValueAtTime(base + bend[0][1], time);
+      for (let i = 1; i < bend.length; i++) o.detune.linearRampToValueAtTime(base + bend[i][1], time + bend[i][0]);
+    });
     return;
   }
   _soPlaySynthNote(trackId, noteIdx, time, vel, lenSteps);
@@ -606,7 +636,7 @@ async function soSaveExtension() {
   }
   const meta = soSamples.map(s => ({ id: s.id, name: s.name, dur: s.dur, kind: s.kind, target: s.target, offset: s.offset, length: s.length, gain: s.gain, rootNote: s.rootNote }));
   const tx = db.transaction('projects', 'readwrite');
-  tx.objectStore('projects').put({ meta, instBuffers: ser, voices: Object.assign({}, soTrackVoices) }, 'autosave-so');
+  tx.objectStore('projects').put({ meta, instBuffers: ser, voices: Object.assign({}, soTrackVoices), bend: (typeof soBendSerialize === 'function') ? soBendSerialize() : {} }, 'autosave-so');
 }
 async function soLoadExtension() {
   const db = await dbPromise;
@@ -639,6 +669,7 @@ async function soLoadExtension() {
   if (data.voices) for (const id of SO_SYNTH_IDS) if (SO_VOICE_BY_ID[data.voices[id]]) soTrackVoices[id] = data.voices[id];
   soPersistVoices();
   const vsel = $('#soVoice'); if (vsel) vsel.value = soTrackVoices[currentPianoTrack];
+  if (typeof soBendLoad === 'function') soBendLoad(data.bend); // absent in old projects = empty curves
   renderSampleList();
 }
 
@@ -1352,6 +1383,7 @@ function soJamMusicState() {
     sections: { enabled: sections.enabled, active: sections.active, bars: sections.bars.slice() },
     littleHands: soLittleHands,
     voices: Object.assign({}, soTrackVoices),
+    bend: (typeof soBendSerialize === 'function') ? soBendSerialize() : {},
     updatedAt: Date.now(),
   };
 }
@@ -1395,12 +1427,13 @@ function soJamApplyMusic(m) {
     }
     if (typeof m.littleHands === 'boolean' && m.littleHands !== soLittleHands) soSetLittleHands(m.littleHands);
     if (m.voices && typeof m.voices === 'object') { for (const id of SO_SYNTH_IDS) if (SO_VOICE_BY_ID[m.voices[id]]) soTrackVoices[id] = m.voices[id]; soPersistVoices(); const vsel = $('#soVoice'); if (vsel) vsel.value = soTrackVoices[currentPianoTrack]; }
+    if (m.bend && typeof soBendLoad === 'function') soBendLoad(m.bend);
     renderSequencer(); drawPianoNotes(); renderPiano(); renderChordBar();
   } finally { SOJ.applyingRemote = false; }
   SOJ.musicHash = soJamMusicHash();
 }
 function soJamMusicHash() {
-  try { return JSON.stringify({ bpm, timeSig, key: soKeyRoot, scale: $('#scale') ? $('#scale').value : 'Chromatic', pattern, pianoPattern, offbeat, sections: { enabled: sections.enabled, active: sections.active, bars: sections.bars }, littleHands: soLittleHands, voices: soTrackVoices }); } catch (e) { return ''; }
+  try { return JSON.stringify({ bpm, timeSig, key: soKeyRoot, scale: $('#scale') ? $('#scale').value : 'Chromatic', pattern, pianoPattern, offbeat, sections: { enabled: sections.enabled, active: sections.active, bars: sections.bars }, littleHands: soLittleHands, voices: soTrackVoices, bend: (typeof soBendSerialize === 'function') ? soBendSerialize() : {} }); } catch (e) { return ''; }
 }
 function soJamPublishMusic() {
   const s = soJamCur(); if (!s || SOJ.mode !== 'live' || SOJ.applyingRemote) return;
@@ -1710,10 +1743,893 @@ SO.lhPlay = soLhPlay;
 SO.lhLastNote = () => soLhLastNote;
 SO.setLittleHands = soSetLittleHands;
 
+/* ================= 6. Editing toolbar — tools, selection, bend, view =================
+   One tool strip shared by piano roll + sequencer. Draw (host behavior),
+   Select (rectangle; button click cycles plain / + add / − subtract),
+   Move, Bend (draw-curve lane under the piano roll), Erase, Duplicate
+   (drag a selection to copy it where dropped). No copy/paste.
+   Selection is local-only (never synced through Jam); bend curves sync
+   with Jam and persist in the project save. View: zoom in/out/fit/
+   selection per surface, UI scale synced with the zoom pill, pinch and
+   Ctrl/Cmd+wheel zoom. */
+let soTool = 'draw';            // draw | select | move | bend | erase | duplicate
+let soSelectMode = 0;           // 0 plain, 1 add (+), 2 subtract (−)
+let soPianoSel = new Set();     // note object refs, current track only
+let soDrumSel = new Set();      // "track:step" keys, active pads only
+let soActiveTab = 'seq';
+let soBend = {};                // trackId -> [{s: step, v: semitones}] sorted
+let soSchedStep = null;         // step being scheduled (bend lookup)
+let soPianoZoom = 1, soSeqZoom = 1;
+const SO_BEND_RANGE = 2;        // ± semitones
+
+function soBendSerialize() {
+  const out = {};
+  for (const id of SO_SYNTH_IDS) if (soBend[id] && soBend[id].length) out[id] = soBend[id].map(p => ({ s: p.s, v: p.v }));
+  return out;
+}
+function soBendLoad(data) {
+  soBend = {};
+  if (data && typeof data === 'object') {
+    for (const id of SO_SYNTH_IDS) {
+      if (!Array.isArray(data[id])) continue;
+      soBend[id] = data[id]
+        .filter(p => p && isFinite(p.s) && isFinite(p.v))
+        .map(p => ({ s: soClamp(+p.s, 0, 127), v: soClamp(+p.v, -SO_BEND_RANGE, SO_BEND_RANGE) }))
+        .sort((a, b) => a.s - b.s);
+      if (!soBend[id].length) delete soBend[id];
+    }
+  }
+  soBendLaneRefresh();
+}
+function soBendValueAt(trackId, step) {
+  const pts = soBend[trackId];
+  if (!pts || !pts.length) return 0;
+  if (step <= pts[0].s) { // ramp in from 0 over the step before the curve
+    const d = pts[0].s - step;
+    return d >= 1 ? 0 : pts[0].v * (1 - d);
+  }
+  const last = pts[pts.length - 1];
+  if (step >= last.s) {
+    const d = step - last.s;
+    return d >= 1 ? 0 : last.v * (1 - d);
+  }
+  for (let i = 1; i < pts.length; i++) {
+    if (step <= pts[i].s) {
+      const a = pts[i - 1], b = pts[i];
+      const t = b.s === a.s ? 1 : (step - a.s) / (b.s - a.s);
+      return a.v + (b.v - a.v) * t;
+    }
+  }
+  return 0;
+}
+/* Detune curve for one sounding note: [[secondsFromStart, cents], ...]
+   or null when the curve is flat zero across the note. */
+function soBendCurveFor(trackId, lenSteps) {
+  if (!soBend[trackId] || !soBend[trackId].length) return null;
+  const start = soSchedStep !== null ? soSchedStep : (isPlaying ? currentStep : null);
+  if (start === null) return null;
+  const secPerStep = 60 / bpm / 4;
+  const span = Math.max(1, lenSteps || 1) + 1;
+  const pts = [];
+  let any = false;
+  for (let d = 0; d <= span + 0.001; d += 0.25) {
+    const v = soBendValueAt(trackId, start + d);
+    if (Math.abs(v) > 0.005) any = true;
+    pts.push([d * secPerStep, v * 100]);
+  }
+  return any ? pts : null;
+}
+const _soScheduleStep = scheduleStep;
+scheduleStep = function (step, time, mode) {
+  soSchedStep = ((step % 128) + 128) % 128;
+  try { _soScheduleStep(step, time, mode); } finally { soSchedStep = null; }
+};
+
+/* ---------- toolbar DOM ---------- */
+const SO_TOOL_DEFS = [
+  ['draw', 'Draw', '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>'],
+  ['select', 'Select', '<rect x="4" y="4" width="16" height="16" rx="1" stroke-dasharray="4 3"/>'],
+  ['move', 'Move', '<path d="M12 3v18M3 12h18"/><path d="m8 7 4-4 4 4M8 17l4 4 4-4M7 8l-4 4 4 4M17 8l4 4-4 4"/>'],
+  ['bend', 'Bend', '<path d="M3 17c5 0 6-10 10-10 3 0 5 3 8 3"/><path d="M3 21h18" stroke-dasharray="3 3"/>'],
+  ['erase', 'Erase', '<path d="m7 21-4.3-4.3a2.4 2.4 0 0 1 0-3.4l9.6-9.6a2.4 2.4 0 0 1 3.4 0l5.6 5.6a2.4 2.4 0 0 1 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/>'],
+  ['duplicate', 'Duplicate', '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'],
+];
+function soToolBtn(id, label, icon) {
+  return '<button data-so-tool="' + id + '" title="' + label + '" aria-pressed="false" class="so-tool-btn relative h-8 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs flex items-center gap-1.5 transition">' +
+    '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' + icon + '</svg>' +
+    '' +
+    (id === 'select' ? '<span id="soSelectBadge" class="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-0.5 rounded-full bg-amber-500 text-black text-[11px] font-bold leading-4 text-center hidden"></span>' : '') +
+    '</button>';
+}
+function soBuildToolbar() {
+  if ($('#soToolbar')) return;
+  const style = document.createElement('style');
+  style.textContent =
+    '.so-tool-btn.so-on{background:#065f46;border-color:#10b981;color:#ecfdf5}' +
+    '.so-tool-btn:disabled{opacity:.35;pointer-events:none}' +
+    '.so-view-btn:disabled{opacity:.35;pointer-events:none}' +
+    '#pianoGrid .piano-note.so-sel{outline:2px solid #fbbf24;outline-offset:0;background:rgba(251,191,36,.92)!important;z-index:6}' +
+    '#sequencer .pad.so-sel{outline:2px solid #fbbf24;outline-offset:-2px;z-index:3}' +
+    '.so-rect{position:fixed;z-index:60;border:1.5px dashed #fbbf24;background:rgba(251,191,36,.14);pointer-events:none}' +
+    '#soBendCanvas{touch-action:none;cursor:crosshair;display:block}' +
+    '#pianoGrid{touch-action:auto}' +
+    'body.so-tool-edit #pianoGrid{touch-action:none}';
+  document.head.appendChild(style);
+
+  const nav = document.querySelector('.tab-btn');
+  const headerRow = nav ? nav.closest('div.flex') : null;
+  const bar = document.createElement('div');
+  bar.id = 'soToolbar';
+  bar.className = 'flex items-center gap-1.5 px-2 sm:px-3 pb-2 flex-wrap';
+  bar.innerHTML =
+    '<div class="flex items-center gap-1 p-1 bg-zinc-950 rounded-xl border border-zinc-900" role="toolbar" aria-label="Editing tools">' +
+      SO_TOOL_DEFS.map(d => soToolBtn(d[0], d[1], d[2])).join('') +
+    '</div>' +
+    '<div id="soSelActions" class="hidden items-center gap-1 p-1 bg-amber-950/40 rounded-xl border border-amber-900/50">' +
+      '<span id="soSelCount" class="text-[11px] mono text-amber-300 px-1"></span>' +
+      '<button data-so-act="delete" class="h-8 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Delete</button>' +
+      '<button data-so-act="quantize" class="h-8 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Quantize</button>' +
+      '<button data-so-act="transpose-down" title="Transpose down" class="h-8 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Transpose −</button>' +
+      '<button data-so-act="transpose-up" title="Transpose up" class="h-8 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">+</button>' +
+      '<button data-so-act="bend-reset" class="h-8 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Bend reset</button>' +
+    '</div>' +
+    '<div class="flex-1"></div>' +
+    '<div class="flex items-center gap-1 p-1 bg-zinc-950 rounded-xl border border-zinc-900" aria-label="View">' +
+      '<button data-so-view="out" title="Zoom out" class="so-view-btn h-8 w-8 grid place-items-center rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3M8 11h6"/></svg></button>' +
+      '<button data-so-view="in" title="Zoom in" class="so-view-btn h-8 w-8 grid place-items-center rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3M11 8v6M8 11h6"/></svg></button>' +
+      '<button data-so-view="fit" title="Zoom to fit" class="so-view-btn h-8 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs flex items-center gap-1"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3"/></svg></button>' +
+      '<button data-so-view="selection" id="soZoomSelBtn" title="Zoom to selection" class="so-view-btn h-8 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs flex items-center gap-1"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="7" y="7" width="10" height="10" rx="1" stroke-dasharray="3 2"/><path d="M3 8V5a2 2 0 0 1 2-2h3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M8 21H5a2 2 0 0 1-2-2v-3"/></svg></button>' +
+      '<div class="w-px h-5 bg-zinc-800 mx-0.5"></div>' +
+      '<span class="text-[10px] text-zinc-500 uppercase px-0.5 hidden sm:inline">UI</span>' +
+      '<button data-so-ui="down" title="Interface smaller" class="so-view-btn h-8 w-7 grid place-items-center rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-sm">−</button>' +
+      '<span id="soUiScaleLabel" class="text-[11px] mono text-zinc-300 w-10 text-center">100%</span>' +
+      '<button data-so-ui="up" title="Interface bigger" class="so-view-btn h-8 w-7 grid place-items-center rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-sm">+</button>' +
+    '</div>';
+  if (headerRow && headerRow.parentNode) headerRow.parentNode.insertBefore(bar, headerRow.nextSibling);
+  else document.body.prepend(bar);
+
+  bar.querySelectorAll('[data-so-tool]').forEach(b => b.onclick = () => soToolButton(b.dataset.soTool));
+  bar.querySelectorAll('[data-so-act]').forEach(b => b.onclick = () => soSelectionAction(b.dataset.soAct));
+  bar.querySelectorAll('[data-so-view]').forEach(b => b.onclick = () => soViewAction(b.dataset.soView));
+  bar.querySelectorAll('[data-so-ui]').forEach(b => b.onclick = () => soUiScale(b.dataset.soUi === 'up' ? 0.1 : -0.1));
+  $$('.tab-btn').forEach(b => b.addEventListener('click', () => {
+    soActiveTab = b.dataset.tab;
+    if (soActiveTab === 'seq' && soTool === 'bend') soSetTool('draw');
+    soRefreshToolbar();
+    if (soActiveTab === 'piano') soBendLaneRefresh();
+  }));
+  const trackSel = $('#pianoTrackSelect');
+  if (trackSel) trackSel.addEventListener('change', () => { soPianoSel.clear(); soRefreshSelection(); soBendLaneRefresh(); });
+  soRefreshToolbar();
+}
+function soToolButton(id) {
+  if (id === 'select' && soTool === 'select') {
+    soSelectMode = (soSelectMode + 1) % 3; // plain -> + add -> − subtract -> plain
+    soRefreshToolbar();
+    return;
+  }
+  soSetTool(id);
+}
+function soSetTool(id) {
+  soTool = id;
+  if (id === 'select') soSelectMode = 0;
+  document.body.classList.toggle('so-tool-edit', id !== 'draw');
+  soRefreshToolbar();
+  soBendLaneRefresh();
+}
+function soRefreshToolbar() {
+  $$('#soToolbar [data-so-tool]').forEach(b => {
+    const on = b.dataset.soTool === soTool;
+    b.classList.toggle('so-on', on);
+    b.setAttribute('aria-pressed', String(on));
+    if (b.dataset.soTool === 'bend') b.disabled = soActiveTab === 'seq';
+  });
+  const badge = $('#soSelectBadge');
+  if (badge) {
+    badge.textContent = soSelectMode === 1 ? '+' : soSelectMode === 2 ? '−' : '';
+    badge.classList.toggle('hidden', !(soTool === 'select' && soSelectMode !== 0));
+  }
+  const lbl = $('#soUiScaleLabel');
+  if (lbl && typeof soZoom !== 'undefined') lbl.textContent = Math.round(soZoom * 100) + '%';
+  soRefreshSelection();
+}
+function soUiScale(delta) {
+  if (typeof soZoom === 'undefined' || typeof soApplyZoom !== 'function') return;
+  soZoom = Math.min(1.5, Math.max(0.5, +(soZoom + delta).toFixed(2)));
+  soApplyZoom();
+  soRefreshToolbar();
+}
+/* ---------- selection state + actions ---------- */
+function soSelSurface() {
+  if (soActiveTab === 'piano' && soPianoSel.size) return 'piano';
+  if (soActiveTab === 'seq' && soDrumSel.size) return 'drums';
+  if (soPianoSel.size) return 'piano';
+  if (soDrumSel.size) return 'drums';
+  return null;
+}
+function soRefreshSelection() {
+  const wrap = $('#soSelActions');
+  const surface = soSelSurface();
+  const count = surface === 'piano' ? soPianoSel.size : surface === 'drums' ? soDrumSel.size : 0;
+  if (wrap) {
+    wrap.classList.toggle('hidden', !count);
+    wrap.classList.toggle('flex', !!count);
+    const c = $('#soSelCount');
+    if (c) c.textContent = count ? count + ' selected' : '';
+    const br = wrap.querySelector('[data-so-act="bend-reset"]');
+    if (br) { br.disabled = surface !== 'piano'; br.style.opacity = surface === 'piano' ? '' : '.35'; }
+  }
+  const zs = $('#soZoomSelBtn');
+  if (zs) zs.disabled = !count;
+}
+function soClearSelection() {
+  soPianoSel.clear(); soDrumSel.clear();
+  drawPianoNotes(); soMarkDrumSelection(); soRefreshSelection();
+}
+function soSelectionAction(act) {
+  const surface = soSelSurface();
+  if (!surface) return;
+  if (act === 'delete') {
+    if (surface === 'piano') {
+      pianoPattern = pianoPattern.filter(p => !soPianoSel.has(p));
+      soPianoSel.clear(); drawPianoNotes();
+    } else {
+      soDrumSel.forEach(k => { const [t, s] = k.split(':').map(Number); pattern[t][s] = 0; });
+      soDrumSel.clear(); renderSequencer();
+    }
+  } else if (act === 'quantize') {
+    if (surface === 'piano') {
+      const g = soQuantGrid();
+      if (!g) { toast('Pick a quantize grid first'); return; }
+      soPianoSel.forEach(p => { p.step = soQuantizeStep(p.step); });
+      soDedupePiano(); drawPianoNotes();
+    } else toast('Already on the grid');
+  } else if (act === 'transpose-up' || act === 'transpose-down') {
+    const d = act === 'transpose-up' ? 1 : -1;
+    soNudgeSelection(0, d);
+  } else if (act === 'bend-reset') {
+    if (surface !== 'piano' || !soPianoSel.size) return;
+    const steps = [...soPianoSel].map(p => [p.step, p.step + (p.len || 1)]);
+    const lo = Math.min(...steps.map(s => s[0])), hi = Math.max(...steps.map(s => s[1]));
+    const pts = soBend[currentPianoTrack] || [];
+    soBend[currentPianoTrack] = pts.filter(p => p.s < lo || p.s > hi);
+    if (!soBend[currentPianoTrack].length) delete soBend[currentPianoTrack];
+    soBendLaneRefresh();
+    toast('Bend cleared');
+  }
+  soRefreshSelection();
+}
+function soDedupePiano() {
+  const seen = new Set();
+  pianoPattern = pianoPattern.filter(p => {
+    const k = p.track + ':' + p.step + ':' + p.note;
+    if (seen.has(k) && !soPianoSel.has(p)) return false;
+    if (seen.has(k)) return false;
+    seen.add(k); return true;
+  });
+  soPianoSel = new Set([...soPianoSel].filter(p => pianoPattern.includes(p)));
+}
+function soNudgeSelection(dStep, dNote) {
+  const surface = soSelSurface();
+  if (!surface) return;
+  if (surface === 'piano') {
+    soPianoSel.forEach(p => {
+      p.step = soClamp(p.step + dStep, 0, 127);
+      p.note = soClamp(p.note + dNote, 0, NOTES - 1);
+      if (dNote && soSnap) p.note = soNearestScaleNote(p.note);
+    });
+    soDedupePiano(); drawPianoNotes();
+  } else {
+    const entries = [...soDrumSel].map(k => { const [t, s] = k.split(':').map(Number); return { t, s, v: pattern[t][s] }; });
+    entries.forEach(e => { pattern[e.t][e.s] = 0; });
+    soDrumSel.clear();
+    entries.forEach(e => {
+      const t = soClamp(e.t - dNote, 0, 14), s = soClamp(e.s + dStep, 0, 127);
+      pattern[t][s] = e.v; soDrumSel.add(t + ':' + s);
+    });
+    renderSequencer();
+  }
+  soRefreshSelection();
+}
+
+/* ---------- piano roll tools ---------- */
+function soPianoPos(e) {
+  const rect = pianoGrid.getBoundingClientRect();
+  const x = (e.clientX - rect.left) / soPianoZoom;
+  const y = (e.clientY - rect.top) / soPianoZoom;
+  return { stepFloat: x / 40 + patternPage * 16, noteFloat: NOTES - 1 - y / 20, x, y };
+}
+function soPianoNoteAt(pos) {
+  const step = Math.floor(pos.stepFloat), note = Math.round(pos.noteFloat);
+  return pianoPattern.find(p => p.track === currentPianoTrack && p.note === note && step >= p.step && step < p.step + (p.len || 1)) || null;
+}
+function soApplyRectSelection(surface, found, mode) {
+  if (surface === 'piano') {
+    if (mode === 0) soPianoSel = new Set(found);
+    else if (mode === 1) found.forEach(p => soPianoSel.add(p));
+    else found.forEach(p => soPianoSel.delete(p));
+    soDrumSel.clear();
+    drawPianoNotes();
+  } else {
+    if (mode === 0) soDrumSel = new Set(found);
+    else if (mode === 1) found.forEach(k => soDrumSel.add(k));
+    else found.forEach(k => soDrumSel.delete(k));
+    soPianoSel.clear();
+    soMarkDrumSelection();
+  }
+  soRefreshSelection();
+}
+function soRectEl() {
+  let el = $('#soRectBox');
+  if (!el) { el = document.createElement('div'); el.id = 'soRectBox'; el.className = 'so-rect'; document.body.appendChild(el); }
+  return el;
+}
+function soShowRect(x0, y0, x1, y1) {
+  const el = soRectEl();
+  el.style.display = 'block';
+  el.style.left = Math.min(x0, x1) + 'px'; el.style.top = Math.min(y0, y1) + 'px';
+  el.style.width = Math.abs(x1 - x0) + 'px'; el.style.height = Math.abs(y1 - y0) + 'px';
+}
+function soHideRect() { const el = $('#soRectBox'); if (el) el.style.display = 'none'; }
+
+let soDrag = null;
+function soPianoPointerDown(e) {
+  if (e.button !== undefined && e.button !== 0) return;
+  const shiftMode = e.shiftKey ? 1 : e.altKey ? 2 : null;
+  if (soTool === 'draw' && shiftMode === null) return; // host draw/resize untouched
+  if (e.target.dataset && e.target.dataset.resizeStep && soTool === 'draw') return;
+  e.preventDefault(); e.stopPropagation();
+  try { pianoGrid.setPointerCapture(e.pointerId); } catch (err) {}
+  const pos = soPianoPos(e);
+  const note = soPianoNoteAt(pos);
+  const mode = shiftMode !== null ? shiftMode : soSelectMode;
+  soDrag = { surface: 'piano', x0: e.clientX, y0: e.clientY, pos0: pos, moved: false, mode, kind: 'rect' };
+  if (shiftMode === null && soTool === 'erase') {
+    soDrag.kind = 'erase';
+    if (note) { pianoPattern = pianoPattern.filter(p => p !== note); soPianoSel.delete(note); drawPianoNotes(); soRefreshSelection(); }
+  } else if (shiftMode === null && (soTool === 'move' || soTool === 'duplicate' || (soTool === 'select' && note && soPianoSel.has(note)))) {
+    if (note) {
+      if (!soPianoSel.has(note)) { soPianoSel = new Set([note]); soDrumSel.clear(); }
+      soDrag.kind = soTool === 'duplicate' ? 'duplicate' : 'move';
+      soDrag.orig = [...soPianoSel].map(p => ({ p, step: p.step, note: p.note }));
+      if (soDrag.kind === 'duplicate') {
+        soDrag.clones = soDrag.orig.map(o => {
+          const c = Object.assign({}, o.p);
+          pianoPattern.push(c);
+          return { p: c, step: o.step, note: o.note };
+        });
+        soDrag.orig = soDrag.clones;
+        soPianoSel = new Set(soDrag.clones.map(o => o.p));
+      }
+      drawPianoNotes(); soRefreshSelection();
+    }
+  } else if (shiftMode === null && soTool === 'bend') {
+    soDrag.kind = 'none'; // bend draws in the lane, grid is inert
+  }
+  // select tool (or shift/alt): rect; click-without-drag handled on up
+  soDrag.clickNote = note;
+}
+function soPianoPointerMove(e) {
+  if (!soDrag || soDrag.surface !== 'piano') return;
+  const dx = e.clientX - soDrag.x0, dy = e.clientY - soDrag.y0;
+  if (Math.abs(dx) + Math.abs(dy) > 4) soDrag.moved = true;
+  if (!soDrag.moved) return;
+  if (soDrag.kind === 'rect') {
+    soShowRect(soDrag.x0, soDrag.y0, e.clientX, e.clientY);
+  } else if (soDrag.kind === 'erase') {
+    const note = soPianoNoteAt(soPianoPos(e));
+    if (note) { pianoPattern = pianoPattern.filter(p => p !== note); soPianoSel.delete(note); drawPianoNotes(); soRefreshSelection(); }
+  } else if (soDrag.kind === 'move' || soDrag.kind === 'duplicate') {
+    let dStep = Math.round(dx / (40 * soPianoZoom));
+    const g = soQuantGrid();
+    if (g) dStep = Math.round(dStep / g) * g;
+    const dNote = -Math.round(dy / (20 * soPianoZoom));
+    soDrag.orig.forEach(o => {
+      o.p.step = soClamp(o.step + dStep, 0, 127);
+      o.p.note = soClamp(o.note + dNote, 0, NOTES - 1);
+      if (dNote && soSnap) o.p.note = soNearestScaleNote(o.p.note);
+    });
+    soDrag.dStep = dStep; soDrag.dNote = dNote;
+    drawPianoNotes();
+  }
+}
+function soPianoPointerUp(e) {
+  if (!soDrag || soDrag.surface !== 'piano') return;
+  const drag = soDrag; soDrag = null;
+  soHideRect();
+  if (drag.kind === 'rect') {
+    if (!drag.moved) {
+      // plain click: select the clicked note (or clear on empty, plain mode)
+      if (drag.clickNote) soApplyRectSelection('piano', [drag.clickNote], drag.mode);
+      else if (drag.mode === 0) { soPianoSel.clear(); drawPianoNotes(); soRefreshSelection(); }
+      return;
+    }
+    const a = drag.pos0, b = soPianoPos(e);
+    const s0 = Math.min(a.stepFloat, b.stepFloat), s1 = Math.max(a.stepFloat, b.stepFloat);
+    const n0 = Math.min(a.noteFloat, b.noteFloat), n1 = Math.max(a.noteFloat, b.noteFloat);
+    const found = pianoPattern.filter(p => p.track === currentPianoTrack &&
+      p.step + (p.len || 1) > s0 && p.step < s1 && p.note >= Math.floor(n0) && p.note <= Math.ceil(n1));
+    soApplyRectSelection('piano', found, drag.mode);
+  } else if (drag.kind === 'duplicate' && !drag.moved) {
+    const clones = new Set((drag.clones || []).map(o => o.p));
+    pianoPattern = pianoPattern.filter(p => !clones.has(p));
+    soPianoSel.clear(); drawPianoNotes(); soRefreshSelection();
+  } else if (drag.kind === 'move' || drag.kind === 'duplicate') {
+    soDedupePiano(); drawPianoNotes(); soRefreshSelection();
+  }
+}
+/* ---------- sequencer tools ---------- */
+function soMarkDrumSelection() {
+  seqEl.querySelectorAll('.pad').forEach(p => {
+    p.classList.toggle('so-sel', soDrumSel.has(p.dataset.t + ':' + p.dataset.s));
+  });
+}
+function soPadAt(e) {
+  const el = document.elementFromPoint(e.clientX, e.clientY);
+  return el && el.closest ? el.closest('.pad') : null;
+}
+function soSeqPointerDown(e) {
+  if (e.button !== undefined && e.button !== 0) return;
+  const pad = e.target.closest ? e.target.closest('.pad') : null;
+  if (!pad) return;
+  const shiftMode = e.shiftKey ? 1 : e.altKey ? 2 : null;
+  if (soTool === 'draw' && shiftMode === null) return; // host pad painting untouched
+  if (soTool === 'bend' && shiftMode === null) return; // bend greyed out on drums
+  e.preventDefault(); e.stopPropagation();
+  try { seqEl.setPointerCapture(e.pointerId); } catch (err) {}
+  const t = +pad.dataset.t, s = +pad.dataset.s;
+  const mode = shiftMode !== null ? shiftMode : soSelectMode;
+  soDrag = { surface: 'drums', x0: e.clientX, y0: e.clientY, t0: t, s0: s, moved: false, mode, kind: 'rect' };
+  if (shiftMode === null && soTool === 'erase') {
+    soDrag.kind = 'erase';
+    pattern[t][s] = 0; soDrumSel.delete(t + ':' + s); renderSequencer(); soRefreshSelection();
+  } else if (shiftMode === null && (soTool === 'move' || soTool === 'duplicate' || (soTool === 'select' && soDrumSel.has(t + ':' + s)))) {
+    if (pattern[t][s] > 0.01 || soDrumSel.has(t + ':' + s)) {
+      if (!soDrumSel.has(t + ':' + s)) { soDrumSel = new Set([t + ':' + s]); soPianoSel.clear(); }
+      soDrag.kind = soTool === 'duplicate' ? 'duplicate' : 'move';
+      soDrag.entries = [...soDrumSel].map(k => { const [tt, ss] = k.split(':').map(Number); return { t: tt, s: ss, v: pattern[tt][ss] }; });
+      soMarkDrumSelection(); soRefreshSelection();
+    }
+  }
+  soDrag.clickKey = pattern[t][s] > 0.01 ? t + ':' + s : null;
+}
+function soSeqPointerMove(e) {
+  if (!soDrag || soDrag.surface !== 'drums') return;
+  const dx = e.clientX - soDrag.x0, dy = e.clientY - soDrag.y0;
+  if (Math.abs(dx) + Math.abs(dy) > 4) soDrag.moved = true;
+  if (!soDrag.moved) return;
+  if (soDrag.kind === 'rect') {
+    soShowRect(soDrag.x0, soDrag.y0, e.clientX, e.clientY);
+  } else if (soDrag.kind === 'erase') {
+    const pad = soPadAt(e);
+    if (pad) {
+      const t = +pad.dataset.t, s = +pad.dataset.s;
+      if (pattern[t][s] !== 0) { pattern[t][s] = 0; soDrumSel.delete(t + ':' + s); renderSequencer(); soRefreshSelection(); }
+    }
+  } else if (soDrag.kind === 'move' || soDrag.kind === 'duplicate') {
+    const pad = soPadAt(e);
+    if (pad) { soDrag.dT = +pad.dataset.t - soDrag.t0; soDrag.dS = +pad.dataset.s - soDrag.s0; }
+    // ghost: shift selected pads visually until drop
+    seqEl.querySelectorAll('.pad.so-sel').forEach(p => { p.style.transform = 'translate(' + dx + 'px,' + dy + 'px)'; p.style.zIndex = 4; p.style.pointerEvents = 'none'; });
+  }
+}
+function soSeqPointerUp(e) {
+  if (!soDrag || soDrag.surface !== 'drums') return;
+  const drag = soDrag; soDrag = null;
+  soHideRect();
+  seqEl.querySelectorAll('.pad.so-sel').forEach(p => { p.style.transform = ''; p.style.zIndex = ''; p.style.pointerEvents = ''; });
+  if (drag.kind === 'rect') {
+    if (!drag.moved) {
+      if (drag.clickKey) soApplyRectSelection('drums', [drag.clickKey], drag.mode);
+      else if (drag.mode === 0) { soDrumSel.clear(); soMarkDrumSelection(); soRefreshSelection(); }
+      return;
+    }
+    const x0 = Math.min(drag.x0, e.clientX), x1 = Math.max(drag.x0, e.clientX);
+    const y0 = Math.min(drag.y0, e.clientY), y1 = Math.max(drag.y0, e.clientY);
+    const found = [];
+    seqEl.querySelectorAll('.pad').forEach(p => {
+      const t = +p.dataset.t, s = +p.dataset.s;
+      if (pattern[t][s] <= 0.01) return;
+      const r = p.getBoundingClientRect();
+      if (r.right > x0 && r.left < x1 && r.bottom > y0 && r.top < y1) found.push(t + ':' + s);
+    });
+    soApplyRectSelection('drums', found, drag.mode);
+  } else if ((drag.kind === 'move' || drag.kind === 'duplicate') && drag.moved && (drag.dT || drag.dS)) {
+    const entries = drag.entries || [];
+    if (drag.kind === 'move') entries.forEach(en => { pattern[en.t][en.s] = 0; });
+    soDrumSel.clear();
+    entries.forEach(en => {
+      const t = soClamp(en.t + (drag.dT || 0), 0, 14);
+      const s = soClamp(en.s + (drag.dS || 0), 0, 127);
+      pattern[t][s] = en.v;
+      soDrumSel.add(t + ':' + s);
+    });
+    renderSequencer(); soRefreshSelection();
+  } else {
+    soMarkDrumSelection();
+  }
+}
+
+/* ---------- bend lane ---------- */
+let soBendCanvas = null, soBendReadout = null, soBendLaneEl = null, soBendDraw = null;
+function soBuildBendLane() {
+  const wrap = $('#pianoGridWrap');
+  if (!wrap || $('#soBendLane')) return;
+  const flexRow = wrap.parentElement;
+  const lane = document.createElement('div');
+  lane.id = 'soBendLane';
+  lane.className = 'hidden border-t border-zinc-900 bg-zinc-950/70';
+  lane.innerHTML =
+    '<div class="flex items-stretch">' +
+      '<div id="soBendSpacer" class="shrink-0 border-r border-zinc-900 flex flex-col items-end justify-center pr-1.5 py-1">' +
+        '<span class="text-[10px] uppercase tracking-wider text-amber-400 font-semibold">Bend</span>' +
+        '<span id="soBendReadout" class="text-[10px] mono text-zinc-400"></span>' +
+      '</div>' +
+      '<div id="soBendView" class="flex-1 min-w-0 overflow-hidden relative">' +
+        '<div id="soBendInner" class="relative"><canvas id="soBendCanvas" height="76"></canvas></div>' +
+      '</div>' +
+    '</div>';
+  flexRow.parentNode.insertBefore(lane, flexRow.nextSibling);
+  soBendLaneEl = lane;
+  soBendCanvas = $('#soBendCanvas');
+  soBendReadout = $('#soBendReadout');
+  const spacer = $('#soBendSpacer');
+  if (spacer && pianoKeys) spacer.style.width = pianoKeys.offsetWidth + 'px';
+
+  const lanePos = e => {
+    const rect = soBendCanvas.getBoundingClientRect();
+    const x = e.clientX - rect.left, y = e.clientY - rect.top;
+    const step = x / (40 * soPianoZoom) + patternPage * 16;
+    const v = soClamp((38 - y) / 32 * SO_BEND_RANGE, -SO_BEND_RANGE, SO_BEND_RANGE);
+    return { step, v };
+  };
+  const writePoint = (step, v) => {
+    const track = currentPianoTrack;
+    const pts = (soBend[track] || []).filter(p => Math.abs(p.s - step) > 0.24);
+    pts.push({ s: Math.round(step * 4) / 4, v: Math.round(v * 100) / 100 });
+    pts.sort((a, b) => a.s - b.s);
+    soBend[track] = pts;
+  };
+  soBendCanvas.addEventListener('pointerdown', e => {
+    if (e.button !== undefined && e.button !== 0) return;
+    e.preventDefault();
+    try { soBendCanvas.setPointerCapture(e.pointerId); } catch (err) {}
+    const p = lanePos(e);
+    soBendDraw = { lastStep: p.step, lastV: p.v };
+    writePoint(p.step, p.v);
+    soBendShowReadout(p.v);
+    soBendLaneDraw();
+  });
+  soBendCanvas.addEventListener('pointermove', e => {
+    const p = lanePos(e);
+    soBendShowReadout(p.v);
+    if (!soBendDraw) return;
+    const from = soBendDraw.lastStep, to = p.step;
+    const steps = Math.max(1, Math.round(Math.abs(to - from) / 0.25));
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      writePoint(from + (to - from) * t, soBendDraw.lastV + (p.v - soBendDraw.lastV) * t);
+    }
+    soBendDraw = { lastStep: p.step, lastV: p.v };
+    soBendLaneDraw();
+  });
+  const endDraw = () => { soBendDraw = null; };
+  soBendCanvas.addEventListener('pointerup', endDraw);
+  soBendCanvas.addEventListener('pointercancel', endDraw);
+  soBendCanvas.addEventListener('pointerleave', () => { if (!soBendDraw) soBendShowReadout(null); });
+  soBendCanvas.addEventListener('dblclick', e => {
+    e.preventDefault();
+    delete soBend[currentPianoTrack];
+    soBendShowReadout(null);
+    soBendLaneRefresh();
+    toast('Bend cleared');
+  });
+  wrap.addEventListener('scroll', () => soBendLaneSyncScroll());
+  soBendLaneRefresh();
+}
+function soBendShowReadout(v) {
+  if (!soBendReadout) return;
+  soBendReadout.textContent = v === null || v === undefined ? '' : (v >= 0 ? '+' : '') + v.toFixed(2) + ' st';
+}
+function soBendLaneSyncScroll() {
+  const inner = $('#soBendInner'), wrap = $('#pianoGridWrap');
+  if (inner && wrap) inner.style.transform = 'translateX(' + (-wrap.scrollLeft) + 'px)';
+}
+function soBendLaneRefresh() {
+  if (!soBendLaneEl) return;
+  const has = !!(soBend[currentPianoTrack] && soBend[currentPianoTrack].length);
+  const show = soTool === 'bend' || has;
+  soBendLaneEl.classList.toggle('hidden', !show);
+  const spacer = $('#soBendSpacer');
+  if (spacer && pianoKeys && pianoKeys.offsetWidth) spacer.style.width = pianoKeys.offsetWidth + 'px';
+  if (show) { soBendLaneDraw(); soBendLaneSyncScroll(); }
+}
+function soBendLaneDraw() {
+  if (!soBendCanvas) return;
+  const w = Math.round(1280 * soPianoZoom), h = 76;
+  if (soBendCanvas.width !== w) soBendCanvas.width = w;
+  soBendCanvas.style.width = w + 'px';
+  const inner = $('#soBendInner');
+  if (inner) inner.style.width = w + 'px';
+  const ctx = soBendCanvas.getContext('2d');
+  ctx.clearRect(0, 0, w, h);
+  const offset = patternPage * 16;
+  const stepPx = 40 * soPianoZoom;
+  const yFor = v => 38 - (v / SO_BEND_RANGE) * 32;
+  ctx.strokeStyle = 'rgba(255,255,255,.07)';
+  ctx.lineWidth = 1;
+  for (let s = 0; s <= 32; s += 4) {
+    ctx.beginPath(); ctx.moveTo(s * stepPx + .5, 0); ctx.lineTo(s * stepPx + .5, h); ctx.stroke();
+  }
+  ctx.strokeStyle = 'rgba(255,255,255,.22)';
+  ctx.beginPath(); ctx.moveTo(0, yFor(0) + .5); ctx.lineTo(w, yFor(0) + .5); ctx.stroke();
+  ctx.fillStyle = 'rgba(161,161,170,.9)';
+  ctx.font = '9px monospace';
+  ctx.fillText('+2', 3, 10);
+  ctx.fillText('−2', 3, h - 3);
+  const pts = soBend[currentPianoTrack];
+  if (!pts || !pts.length) return;
+  // shaded bent region + curve
+  ctx.beginPath();
+  let started = false;
+  for (let s = offset; s <= offset + 32; s += 0.25) {
+    const x = (s - offset) * stepPx, y = yFor(soBendValueAt(currentPianoTrack, s));
+    if (!started) { ctx.moveTo(x, yFor(0)); ctx.lineTo(x, y); started = true; }
+    else ctx.lineTo(x, y);
+  }
+  ctx.lineTo(32 * stepPx, yFor(0));
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(245,158,11,.20)';
+  ctx.fill();
+  ctx.beginPath();
+  for (let s = offset; s <= offset + 32; s += 0.25) {
+    const x = (s - offset) * stepPx, y = yFor(soBendValueAt(currentPianoTrack, s));
+    if (s === offset) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.strokeStyle = '#f59e0b';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.fillStyle = '#fbbf24';
+  pts.forEach(p => {
+    if (p.s < offset || p.s > offset + 32) return;
+    ctx.beginPath();
+    ctx.arc((p.s - offset) * stepPx, yFor(p.v), 2.5, 0, Math.PI * 2);
+    ctx.fill();
+  });
+}
+/* ---------- view: zoom in/out/fit/selection + pinch/wheel ---------- */
+function soApplyPianoZoom() {
+  const z = soPianoZoom;
+  pianoGrid.style.width = (1280 * z) + 'px';
+  pianoGrid.style.height = (480 * z) + 'px';
+  pianoGrid.style.transform = 'scale(' + z + ')';
+  pianoGrid.style.transformOrigin = '0 0';
+  if (pianoKeys) {
+    pianoKeys.style.height = (480 * z) + 'px';
+    pianoKeys.style.transform = 'scaleY(' + z + ')';
+    pianoKeys.style.transformOrigin = '0 0';
+  }
+  soBendLaneDraw();
+  soBendLaneSyncScroll();
+}
+function soSetPianoZoom(z, centerClientX, centerClientY) {
+  const wrap = $('#pianoGridWrap');
+  const old = soPianoZoom;
+  z = soClamp(z, 0.25, 3);
+  if (!wrap || z === old) { soPianoZoom = z; soApplyPianoZoom(); return; }
+  const rect = wrap.getBoundingClientRect();
+  const cx = centerClientX !== undefined ? centerClientX - rect.left : wrap.clientWidth / 2;
+  const cy = centerClientY !== undefined ? centerClientY - rect.top : wrap.clientHeight / 2;
+  const stepAt = (wrap.scrollLeft + cx) / (40 * old);
+  const noteYAt = (wrap.scrollTop + cy) / old;
+  soPianoZoom = z;
+  soApplyPianoZoom();
+  wrap.scrollLeft = Math.max(0, stepAt * 40 * z - cx);
+  wrap.scrollTop = Math.max(0, noteYAt * z - cy);
+  soBendLaneSyncScroll();
+}
+function soApplySeqZoom() {
+  seqEl.style.width = (100 * soSeqZoom) + '%';
+  const ind = $('#stepsIndicator');
+  if (ind) ind.style.width = (100 * soSeqZoom) + '%';
+}
+function soSetSeqZoom(z) {
+  soSeqZoom = soClamp(z, 0.4, 3);
+  soApplySeqZoom();
+}
+function soViewAction(act) {
+  const piano = soActiveTab === 'piano';
+  if (act === 'in' || act === 'out') {
+    const f = act === 'in' ? 1.25 : 0.8;
+    if (piano) soSetPianoZoom(soPianoZoom * f); else soSetSeqZoom(soSeqZoom * f);
+  } else if (act === 'fit') {
+    if (piano) {
+      const wrap = $('#pianoGridWrap');
+      if (wrap && wrap.clientWidth) {
+        soPianoZoom = soClamp(Math.min(wrap.clientWidth / 1280, wrap.clientHeight / 480), 0.25, 3);
+        soApplyPianoZoom();
+        wrap.scrollLeft = 0; wrap.scrollTop = 0;
+        soBendLaneSyncScroll();
+      }
+    } else soSetSeqZoom(1);
+  } else if (act === 'selection') {
+    soZoomToSelection();
+  }
+}
+function soZoomToSelection() {
+  const surface = soSelSurface();
+  if (!surface) return;
+  if (surface === 'piano') {
+    const wrap = $('#pianoGridWrap');
+    if (!wrap || !wrap.clientWidth) return;
+    const notes = [...soPianoSel];
+    const s0 = Math.min(...notes.map(p => p.step));
+    const s1 = Math.max(...notes.map(p => p.step + (p.len || 1)));
+    const n0 = Math.min(...notes.map(p => p.note));
+    const n1 = Math.max(...notes.map(p => p.note));
+    const wPx = Math.max(40, (s1 - s0) * 40), hPx = Math.max(20, (n1 - n0 + 1) * 20);
+    soPianoZoom = soClamp(Math.min(wrap.clientWidth / (wPx + 120), wrap.clientHeight / (hPx + 80)), 0.25, 3);
+    soApplyPianoZoom();
+    const offset = patternPage * 16;
+    wrap.scrollLeft = Math.max(0, (s0 - offset) * 40 * soPianoZoom - 60);
+    wrap.scrollTop = Math.max(0, (NOTES - 1 - n1) * 20 * soPianoZoom - 40);
+    soBendLaneSyncScroll();
+  } else {
+    const section = $('#tab-seq');
+    const pads = [...soDrumSel].map(k => { const [t, s] = k.split(':').map(Number); return seqEl.querySelector('.pad[data-t="' + t + '"][data-s="' + s + '"]'); }).filter(Boolean);
+    if (!section || !pads.length) return;
+    const rects = pads.map(p => p.getBoundingClientRect());
+    const bboxW = Math.max(...rects.map(r => r.right)) - Math.min(...rects.map(r => r.left));
+    if (bboxW > 0) soSetSeqZoom(soSeqZoom * (section.clientWidth - 120) / bboxW);
+    const first = pads[0].getBoundingClientRect(), sec = section.getBoundingClientRect();
+    section.scrollLeft += first.left - sec.left - 100;
+    section.scrollTop += first.top - sec.top - 80;
+  }
+}
+function soBindZoomGestures() {
+  const wrap = $('#pianoGridWrap');
+  const seqSection = $('#tab-seq');
+  const wheel = (surface) => e => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    const f = e.deltaY < 0 ? 1.1 : 0.9;
+    if (surface === 'piano') soSetPianoZoom(soPianoZoom * f, e.clientX, e.clientY);
+    else soSetSeqZoom(soSeqZoom * f);
+  };
+  if (wrap) wrap.addEventListener('wheel', wheel('piano'), { passive: false });
+  if (seqSection) seqSection.addEventListener('wheel', wheel('seq'), { passive: false });
+  // Pinch: two pointers on a surface zoom it; cancels any tool drag.
+  const pinch = (el, surface) => {
+    if (!el) return;
+    const pointers = new Map();
+    let startDist = 0, startZoom = 1;
+    el.addEventListener('pointerdown', e => {
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pointers.size === 2) {
+        const [a, b] = [...pointers.values()];
+        startDist = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+        startZoom = surface === 'piano' ? soPianoZoom : soSeqZoom;
+        soDrag = null; soHideRect();
+      }
+    }, true);
+    el.addEventListener('pointermove', e => {
+      if (!pointers.has(e.pointerId)) return;
+      pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pointers.size === 2 && startDist) {
+        const [a, b] = [...pointers.values()];
+        const d = Math.hypot(a.x - b.x, a.y - b.y);
+        const z = startZoom * d / startDist;
+        if (surface === 'piano') soSetPianoZoom(z, (a.x + b.x) / 2, (a.y + b.y) / 2);
+        else soSetSeqZoom(z);
+      }
+    }, true);
+    const done = e => { pointers.delete(e.pointerId); if (pointers.size < 2) startDist = 0; };
+    el.addEventListener('pointerup', done, true);
+    el.addEventListener('pointercancel', done, true);
+  };
+  pinch(wrap, 'piano');
+  pinch(seqSection, 'seq');
+}
+
+/* ---------- keyboard ---------- */
+function soBindToolKeys() {
+  document.addEventListener('keydown', e => {
+    const t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'SELECT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+    const k = e.key;
+    if (k === 'Escape') { soClearSelection(); return; }
+    if ((k === 'Delete' || k === 'Backspace') && soSelSurface()) { e.preventDefault(); soSelectionAction('delete'); return; }
+    if (k.startsWith('Arrow') && soSelSurface()) {
+      e.preventDefault();
+      if (k === 'ArrowLeft') soNudgeSelection(-1, 0);
+      else if (k === 'ArrowRight') soNudgeSelection(1, 0);
+      else if (k === 'ArrowUp') soNudgeSelection(0, 1);
+      else if (k === 'ArrowDown') soNudgeSelection(0, -1);
+      return;
+    }
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const lk = k.toLowerCase();
+    if (lk === 'v') soToolButton('select');
+    else if (lk === 'b') soSetTool('draw');
+    else if (lk === 'm') soSetTool('move');
+    else if (lk === 'p') { if (soActiveTab !== 'seq') soSetTool('bend'); }
+    else if (lk === 'e') soSetTool('erase');
+    else if (k === '+' || k === '=') soViewAction('in');
+    else if (k === '-' || k === '_') soViewAction('out');
+    else if (k === '0') soViewAction('fit');
+    else if (k === ')' || lk === 'f') soViewAction('selection');
+  });
+}
+
+/* ---------- host render wraps: selection highlight + zoom ---------- */
+const _soDrawPianoNotes = drawPianoNotes;
+drawPianoNotes = function () {
+  _soDrawPianoNotes();
+  soPianoSel = new Set([...soPianoSel].filter(p => pianoPattern.includes(p)));
+  if (soPianoSel.size) {
+    const keys = new Set([...soPianoSel].map(p => p.step + ':' + p.note));
+    pianoGrid.querySelectorAll('.piano-note').forEach(el => {
+      const h = el.querySelector('[data-resize-step]');
+      if (h && keys.has(h.dataset.resizeStep + ':' + h.dataset.resizeNote)) el.classList.add('so-sel');
+    });
+  }
+  soRefreshSelection();
+  soBendLaneDraw();
+};
+const _soRenderSequencer = renderSequencer;
+renderSequencer = function () {
+  _soRenderSequencer();
+  soMarkDrumSelection();
+  soRefreshSelection();
+};
+const _soRenderPianoZoom = renderPiano;
+renderPiano = function () {
+  _soRenderPianoZoom();
+  soApplyPianoZoom();
+};
+const _soUpdatePlayhead = updatePlayhead;
+updatePlayhead = function () {
+  _soUpdatePlayhead();
+  const ph = $('#pianoPlayhead');
+  if (ph && ph.style.display !== 'none') {
+    const activeStep = playMode === 'song' ? globalStep : currentStep;
+    const rel = activeStep - (patternPage * 16);
+    if (rel >= 0 && rel < 32) ph.style.left = (rel * 40 * soPianoZoom) + 'px';
+  }
+};
+function soBuildTools() {
+  soBuildToolbar();
+  soBuildBendLane();
+  pianoGrid.addEventListener('pointerdown', soPianoPointerDown, true);
+  pianoGrid.addEventListener('pointermove', soPianoPointerMove, true);
+  pianoGrid.addEventListener('pointerup', soPianoPointerUp, true);
+  pianoGrid.addEventListener('pointercancel', soPianoPointerUp, true);
+  seqEl.addEventListener('pointerdown', soSeqPointerDown, true);
+  seqEl.addEventListener('pointermove', soSeqPointerMove, true);
+  seqEl.addEventListener('pointerup', soSeqPointerUp, true);
+  seqEl.addEventListener('pointercancel', soSeqPointerUp, true);
+  soBindZoomGestures();
+  soBindToolKeys();
+  soApplyPianoZoom();
+  soRefreshToolbar();
+}
+SO.tool = () => soTool;
+SO.setTool = soSetTool;
+SO.selectMode = () => soSelectMode;
+SO.pianoSelection = () => [...soPianoSel];
+SO.drumSelection = () => [...soDrumSel];
+SO.bend = () => soBendSerialize();
+SO.bendValueAt = soBendValueAt;
+SO.pianoZoom = () => soPianoZoom;
+SO.seqZoom = () => soSeqZoom;
+SO.setPianoZoom = soSetPianoZoom;
+SO.setSeqZoom = soSetSeqZoom;
+SO.view = soViewAction;
 /* ================= Init ================= */
 soBuildSamplePanel();
 soBuildPianoControls();
 soBuildVoicePicker();
+soBuildTools();
 soBuildLittleHands();
 soBuildTapTempo();
 soBuildScope();
