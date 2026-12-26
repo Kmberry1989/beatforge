@@ -7181,6 +7181,696 @@ SO.vocal = {
   wavBlob: soVbWavBlob,
 };
 
+
+/* ================= 15. Project manager =================
+   Named projects in BeatForgeDB ('proj:<id>' records + 'proj-index').
+   A project captures everything Save captured before (host pattern/
+   piano/buffers/plugin chains + extension samples/voices/bend/play/
+   boards) plus key/scale/sections/offbeat/mixer, stay-in-key, ambient,
+   fretboard, DJ settings, auto tune, and the Vocal Booth (layers,
+   comp, chain, lyrics, take PCM — scoped per project). The old single
+   'autosave' + 'autosave-so' slots migrate into a named project on
+   first run and keep being written on Save for compatibility.
+   Export = one .soundingout.json file, audio as base64 Float32. */
+let soProjIndex = null;      // {currentId, projects:[{id,name,created,modified,size}]}
+let soProjDirty = false;
+let soProjLoadedId = null;  // project actually on screen this session
+let soProjSavedHash = '';
+function soProjDbGet(key) {
+  return dbPromise.then(db => new Promise(res => {
+    const rq = db.transaction('projects').objectStore('projects').get(key);
+    rq.onsuccess = () => res(rq.result || null); rq.onerror = () => res(null);
+  }));
+}
+function soProjDbPut(key, val) {
+  return dbPromise.then(db => new Promise(res => {
+    const tx = db.transaction('projects', 'readwrite');
+    tx.objectStore('projects').put(val, key);
+    tx.oncomplete = res; tx.onerror = res;
+  }));
+}
+function soProjDbDel(key) {
+  return dbPromise.then(db => new Promise(res => {
+    const tx = db.transaction('projects', 'readwrite');
+    tx.objectStore('projects').delete(key);
+    tx.oncomplete = res; tx.onerror = res;
+  }));
+}
+function soProjCurrent() {
+  if (!soProjIndex || !soProjIndex.currentId) return null;
+  return soProjIndex.projects.find(p => p.id === soProjIndex.currentId) || null;
+}
+function soProjBufSer(buf) {
+  if (!buf) return null;
+  const channels = [];
+  for (let c = 0; c < buf.numberOfChannels; c++) channels.push(buf.getChannelData(c).slice(0));
+  return { sr: buf.sampleRate, channels };
+}
+function soProjBufDeser(sb) {
+  if (!sb || !sb.channels || !sb.channels.length) return null;
+  const chans = sb.channels.map(ch => ch instanceof Float32Array ? ch : new Float32Array(ch));
+  const buf = audioCtx.createBuffer(chans.length, chans[0].length, sb.sr);
+  chans.forEach((d, c) => buf.copyToChannel(d, c));
+  return buf;
+}
+async function soProjCaptureBooth() {
+  const layers = soVb.layers.map(l => Object.assign({}, l, { takes: undefined, _render: undefined }));
+  const takes = [];
+  for (const layer of soVb.layers) {
+    for (const t of layer.takes) {
+      let channels = null, sr = 48000;
+      if (t.buffer) { const s = soProjBufSer(t.buffer); channels = s.channels; sr = s.sr; }
+      else if (t.raw) { channels = t.raw.channels.map(c => c.slice(0)); sr = t.raw.sr; }
+      if (channels) takes.push({ id: t.id, layerId: layer.id, name: t.name, bpm: t.bpm,
+        bars: t.bars, created: t.created, sr, channels });
+    }
+  }
+  return {
+    settings: { countIn: soVb.countIn, loopRec: soVb.loopRec, monitor: false, guide: soVb.guide,
+      print: soVb.print, punchOn: soVb.punchOn, punchIn: soVb.punchIn, punchOut: soVb.punchOut,
+      nudgeMs: soVb.nudgeMs, recLayerId: soVb.recLayerId },
+    chain: Object.assign({}, soVb.chain),
+    lyrics: soVb.lyrics, lyricTimes: soVb.lyricTimes.slice(),
+    layers, takes,
+  };
+}
+async function soProjCapture() {
+  const serializedBuffers = {};
+  for (const id in customBuffers) serializedBuffers[id] = soProjBufSer(customBuffers[id]);
+  const instSer = {};
+  for (const id in soInstBuffers) instSer[id] = soProjBufSer(soInstBuffers[id]);
+  const sampleBuffers = {};
+  soSamples.forEach(s => { if (s.buffer) sampleBuffers[s.id] = soProjBufSer(s.buffer); });
+  const mixer = {};
+  for (const id in tracks) {
+    const t = tracks[id];
+    if (t.gain) mixer[id] = { gain: t.gain.gain.value, pan: t.panner.pan.value,
+      eqLow: t.eqLow.gain.value, eqMid: t.eqMid.gain.value, eqHigh: t.eqHigh.gain.value,
+      mute: !!t.mute, solo: !!t.solo, sendRev: t.sendRev || 0, sendDel: t.sendDel || 0 };
+  }
+  return {
+    host: {
+      bpm, swing, pattern: JSON.parse(JSON.stringify(pattern)), sounds: sounds.slice(),
+      pianoPattern: JSON.parse(JSON.stringify(pianoPattern)),
+      customBuffers: serializedBuffers,
+      chains: Object.fromEntries(Object.entries(tracks).map(([id, t]) => [id,
+        (t.plugins || []).map((p, i) => p ? { key: p.key,
+          params: Object.fromEntries((t.pluginNodes[i] && t.pluginNodes[i]._bf ? t.pluginNodes[i]._bf.params : [])
+            .map(pp => [pp.id, t.pluginNodes[i].parameters.get(pp.id).value])) } : null)])),
+    },
+    ext: {
+      meta: soSamples.map(s => ({ id: s.id, name: s.name, dur: s.dur, kind: s.kind, target: s.target,
+        offset: s.offset, length: s.length, gain: s.gain, rootNote: s.rootNote })),
+      instBuffers: instSer, sampleBuffers,
+      voices: Object.assign({}, soTrackVoices),
+      bend: soBendSerialize(), play: soPlaySerialize(), boards: soBoardsSerialize(),
+    },
+    extra: {
+      timeSig, patternLengthBars,
+      offbeat: { enabled: offbeat.enabled, sig: offbeat.sig, steps: offbeat.steps,
+        track: offbeat.track, pattern: offbeat.pattern.slice() },
+      sections: { enabled: sections.enabled, active: sections.active, bars: sections.bars.slice() },
+      key: soKeyRoot, scale: $('#scale') ? $('#scale').value : 'Chromatic',
+      littleHands: soLittleHands, stayInKey: soStayInKey,
+      ambient: Object.assign({}, soAmbient, { on: false }),
+      fret: Object.assign({}, soFret), dj: JSON.parse(JSON.stringify(soDjSettings)),
+      tune: Object.assign({}, soTune), mixer,
+      projectClips: JSON.parse(JSON.stringify(projectClips)),
+      arrangement: JSON.parse(JSON.stringify(arrangement)),
+    },
+    booth: await soProjCaptureBooth(),
+  };
+}
+function soProjSize(data) {
+  let n = 0;
+  const walk = v => {
+    if (!v || typeof v !== 'object') return;
+    if (v instanceof Float32Array) { n += v.byteLength; return; }
+    if (Array.isArray(v)) { v.forEach(walk); return; }
+    Object.values(v).forEach(walk);
+  };
+  walk(data);
+  try { n += JSON.stringify(data, (k, v) => v instanceof Float32Array ? 0 : v).length; } catch (e) {}
+  return n;
+}
+function soProjFmtSize(n) {
+  if (!n) return '';
+  return n > 1048576 ? (n / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB';
+}
+async function soProjApplyBooth(booth) {
+  if (!booth) booth = { layers: [], takes: [], chain: null, lyrics: '', lyricTimes: [], settings: {} };
+  soVbWaveStop(); soVbKeeperStop();
+  soVbUndoStack = []; soVbRedoStack = [];
+  soVbTakeRegistry.clear();
+  const layers = (booth.layers && booth.layers.length) ? booth.layers.map(l =>
+    Object.assign({}, l, { takes: [], _render: null })) :
+    [{ id: 'lead', name: 'Lead', kind: 'lead', steps: 0, detune: 0, delayMs: 0, voices: 6,
+      mute: false, solo: false, vol: 0.9, pan: 0, preset: 'pop', takes: [], comp: {}, collapsed: false }];
+  soVb.layers = layers;
+  /* rewrite booth IndexedDB with this project's takes */
+  try {
+    const db = await soVbOpenDb();
+    await new Promise(res => {
+      const tx = db.transaction('takes', 'readwrite');
+      tx.objectStore('takes').clear();
+      tx.oncomplete = res; tx.onerror = res;
+    });
+  } catch (e) {}
+  for (const row of (booth.takes || [])) {
+    const layer = soVbLayer(row.layerId) || soVbLead();
+    if (!layer) continue;
+    const chans = row.channels.map(ch => ch instanceof Float32Array ? ch : new Float32Array(ch));
+    const take = { id: row.id, name: row.name, bpm: row.bpm, bars: row.bars, created: row.created,
+      raw: { sr: row.sr, channels: chans }, buffer: null };
+    layer.takes.push(take);
+    soVbRegisterTake(take);
+    soVbStoreTake({ id: row.id, name: row.name, bpm: row.bpm, bars: row.bars, created: row.created,
+      buffer: { numberOfChannels: chans.length, sampleRate: row.sr,
+        getChannelData: c => chans[c] } }, layer.id);
+  }
+  soVb.layers.forEach(l => l.takes.sort((a, b) => a.created - b.created));
+  if (booth.chain) soVb.chain = Object.assign({}, booth.chain);
+  soVb.lyrics = booth.lyrics || '';
+  soVb.lyricTimes = booth.lyricTimes || [];
+  soVb.lyricTapNext = 0;
+  const s = booth.settings || {};
+  ['countIn', 'loopRec', 'guide', 'print', 'punchOn', 'punchIn', 'punchOut', 'nudgeMs'].forEach(k => {
+    if (s[k] !== undefined) soVb[k] = s[k];
+  });
+  soVb.monitor = false;
+  soVb.recLayerId = soVbLayer(s.recLayerId) ? s.recLayerId : 'lead';
+  soVbWaveSel = { kind: 'keeper' }; soVbWaveView = { start: 0, dur: 1 }; soVbWaveSeek = 0;
+  soVbInvalidate(); soVbPersist();
+  soVbMaterialize();
+  soVbSyncChainUi();
+  const ta = $('#soVbLyrics'); if (ta) ta.value = soVb.lyrics;
+  [['#soVbCountIn', soVb.countIn], ['#soVbLoopRec', soVb.loopRec], ['#soVbGuide', soVb.guide],
+   ['#soVbPunch', soVb.punchOn], ['#soVbPrint', soVb.print], ['#soVbMonitor', false]]
+    .forEach(([sel, on]) => { const el = $(sel); if (el) soVbPaintToggle(el, on); });
+  soVbRenderLayers(); soVbRenderLyrics(); soVbHistoryUi();
+}
+async function soProjApply(data) {
+  await initAudio();
+  const host = data.host || {}, ext = data.ext || {}, extra = data.extra || {};
+  if (typeof host.bpm === 'number') { bpm = host.bpm; const b = $('#bpm'); if (b) b.value = bpm; }
+  if (typeof host.swing === 'number') { swing = host.swing; const s = $('#swing'); if (s) s.value = swing; }
+  if (Array.isArray(host.pattern)) pattern = host.pattern;
+  if (Array.isArray(host.sounds)) sounds = host.sounds;
+  if (Array.isArray(host.pianoPattern)) pianoPattern = host.pianoPattern;
+  customBuffers = {};
+  for (const id in (host.customBuffers || {})) {
+    const buf = soProjBufDeser(host.customBuffers[id]);
+    if (buf) customBuffers[id] = buf;
+  }
+  if (typeof extra.timeSig === 'number') { timeSig = extra.timeSig; const t = $('#timeSig'); if (t) t.value = String(timeSig); }
+  if (typeof extra.patternLengthBars === 'number') {
+    patternLengthBars = extra.patternLengthBars;
+    const sl = $('#seqLength'), pl = $('#pianoLength');
+    if (sl) sl.value = String(patternLengthBars);
+    if (pl) pl.value = String(patternLengthBars);
+  }
+  if (extra.offbeat) {
+    offbeat.enabled = !!extra.offbeat.enabled;
+    if (extra.offbeat.sig && OFFBEAT_SIGS[extra.offbeat.sig]) {
+      offbeat.sig = extra.offbeat.sig; offbeat.steps = OFFBEAT_SIGS[extra.offbeat.sig];
+    }
+    if (typeof extra.offbeat.track === 'number') offbeat.track = extra.offbeat.track;
+    if (Array.isArray(extra.offbeat.pattern)) offbeat.pattern = extra.offbeat.pattern.slice(0, 32);
+    if (typeof renderOffbeat === 'function') renderOffbeat();
+  }
+  if (extra.sections) {
+    sections.enabled = !!extra.sections.enabled;
+    sections.active = extra.sections.active || 0;
+    if (Array.isArray(extra.sections.bars)) sections.bars = extra.sections.bars.slice();
+    if (typeof renderSections === 'function') renderSections();
+  }
+  if (typeof extra.key === 'number') { soKeyRoot = extra.key; const k = $('#soKey'); if (k) k.value = String(soKeyRoot); }
+  if (extra.scale && SO_SCALES[extra.scale]) { const sc = $('#scale'); if (sc) sc.value = extra.scale; }
+  if (typeof extra.littleHands === 'boolean' && extra.littleHands !== soLittleHands) soSetLittleHands(extra.littleHands);
+  if (extra.stayInKey) soSetStayInKey(extra.stayInKey);
+  if (extra.ambient) { Object.assign(soAmbient, extra.ambient); soAmbient.on = false; soAmbientPersist(); }
+  if (extra.fret) { Object.assign(soFret, extra.fret); soFretPersist(); if (typeof soFretRender === 'function') soFretRender(); }
+  if (extra.dj) { soDjSettings = extra.dj; try { localStorage.setItem('so-dj', JSON.stringify(soDjSettings)); } catch (e) {} }
+  if (extra.tune) { Object.assign(soTune, extra.tune); try { localStorage.setItem('so-autotune', JSON.stringify(soTune)); } catch (e) {} }
+  projectClips = extra.projectClips || {};
+  arrangement = extra.arrangement || [];
+  /* samples + voices + bend/play/boards */
+  soInstBuffers = {};
+  for (const id in (ext.instBuffers || {})) {
+    const buf = soProjBufDeser(ext.instBuffers[id]);
+    if (buf) soInstBuffers[id] = buf;
+  }
+  const sampleBufs = {};
+  for (const id in (ext.sampleBuffers || {})) sampleBufs[id] = soProjBufDeser(ext.sampleBuffers[id]);
+  soSamples = [];
+  (ext.meta || []).forEach(m => {
+    const s = Object.assign({}, m, { buffer: sampleBufs[m.id] || null });
+    if (!s.buffer && m.kind === 'drum' && m.target && customBuffers[m.target]) s.buffer = customBuffers[m.target];
+    if (!s.buffer && m.kind === 'inst' && m.target && soInstBuffers[m.target]) s.buffer = soInstBuffers[m.target];
+    if (s.buffer) soSamples.push(s);
+  });
+  if (ext.voices) for (const id of SO_SYNTH_IDS) {
+    soTrackVoices[id] = SO_VOICE_BY_ID[ext.voices[id]] ? ext.voices[id] : SO_TRACK_DEFAULT_VOICE[id];
+  }
+  soPersistVoices();
+  const vsel = $('#soVoice'); if (vsel) vsel.value = soTrackVoices[currentPianoTrack];
+  soBendLoad(ext.bend || {});
+  soPlayLoad(ext.play || { magic: { on: false }, arp: {}, auto: { density: 0.5, tracks: {} } });
+  soBoardsLoad(ext.boards || {});
+  /* mixer */
+  if (extra.mixer) for (const id in extra.mixer) {
+    const t = tracks[id], m = extra.mixer[id];
+    if (!t || !t.gain) continue;
+    t.gain.gain.value = m.gain; t.panner.pan.value = m.pan;
+    t.eqLow.gain.value = m.eqLow; t.eqMid.gain.value = m.eqMid; t.eqHigh.gain.value = m.eqHigh;
+    t.mute = !!m.mute; t.solo = !!m.solo; t.sendRev = m.sendRev || 0; t.sendDel = m.sendDel || 0;
+  }
+  /* plugin chains: clear slots the project doesn't use, load the rest */
+  for (const [id, chain] of Object.entries(host.chains || {})) {
+    const t = tracks[id];
+    if (!t) continue;
+    for (let i = 0; i < chain.length; i++) {
+      const c = chain[i];
+      if (c && c.key) {
+        if (!t.plugins[i] || t.plugins[i].key !== c.key) await loadBuiltIn(id, i, c.key);
+        if (c.params && t.pluginNodes[i]) {
+          for (const pid in c.params) {
+            const param = t.pluginNodes[i].parameters.get(pid);
+            if (param) param.value = c.params[pid];
+          }
+        }
+      } else if (t.pluginNodes[i]) {
+        try { t.pluginNodes[i].disconnect(); } catch (e) {}
+        t.pluginNodes[i] = null; t.plugins[i] = null;
+        if (typeof rebuildTrackChain === 'function') rebuildTrackChain(id);
+      }
+    }
+  }
+  await soProjApplyBooth(data.booth);
+  renderSequencer(); drawPianoNotes(); renderMixer(); renderPiano(); renderChordBar(); renderSampleList();
+  if (typeof updateMixerSlots === 'function') updateMixerSlots();
+  if (typeof updatePluginRack === 'function') updatePluginRack();
+}
+function soProjHash() {
+  try {
+    return JSON.stringify({
+      bpm, swing, pattern, sounds, pianoPattern, timeSig, patternLengthBars,
+      offbeat, sections, key: soKeyRoot, scale: $('#scale') ? $('#scale').value : '',
+      voices: soTrackVoices, bend: soBendSerialize(), play: soPlaySerialize(), boards: soBoardsSerialize(),
+      samples: soSamples.map(s => [s.id, s.kind, s.target]),
+      custom: Object.keys(customBuffers), inst: Object.keys(soInstBuffers),
+      booth: { layers: soVb.layers.map(l => [l.id, l.kind, l.comp, l.takes.map(t => t.id), l.mute, l.solo, l.vol, l.pan, l.preset]),
+        chain: soVb.chain, lyrics: soVb.lyrics },
+    });
+  } catch (e) { return ''; }
+}
+function soProjDirtyUi() {
+  const cur = soProjCurrent();
+  const nameEl = $('#soProjName');
+  if (nameEl) nameEl.textContent = (cur ? cur.name : 'Untitled') + (soProjDirty ? ' •' : '');
+  const saveBtn = $('#savePreset');
+  if (saveBtn) saveBtn.textContent = soProjDirty ? 'Save •' : 'Save';
+}
+function soProjMarkSaved() {
+  soProjSavedHash = soProjHash();
+  soProjDirty = false;
+  soProjDirtyUi();
+}
+async function soProjSaveIndex() { await soProjDbPut('proj-index', soProjIndex); }
+async function soProjWriteRecord(meta, data) {
+  meta.modified = Date.now();
+  meta.size = soProjSize(data);
+  await soProjDbPut('proj:' + meta.id, { id: meta.id, name: meta.name, created: meta.created,
+    modified: meta.modified, data });
+  await soProjSaveIndex();
+}
+async function soProjSaveCurrent() {
+  let cur = soProjCurrent();
+  if (cur && soProjLoadedId !== cur.id &&
+      !confirm(cur.name + " isn't open. Overwrite it with what's on screen?")) return null;
+  const data = await soProjCapture();
+  if (!cur) {
+    cur = { id: 'p' + soUid(), name: 'Untitled', created: Date.now(), modified: Date.now(), size: 0 };
+    soProjIndex.projects.push(cur);
+    soProjIndex.currentId = cur.id;
+  }
+  await soProjWriteRecord(cur, data);
+  soProjLoadedId = cur.id;
+  /* keep legacy slots in sync */
+  try { await saveProjectDB(); await soSaveExtension(); } catch (e) {}
+  soProjMarkSaved();
+  soProjRenderList();
+  toast('Saved ' + cur.name);
+  return cur;
+}
+async function soProjSaveAs() {
+  const cur = soProjCurrent();
+  const name = prompt('Project name', cur ? cur.name + ' copy' : 'Untitled');
+  if (!name || !name.trim()) return null;
+  const meta = { id: 'p' + soUid(), name: name.trim(), created: Date.now(), modified: Date.now(), size: 0 };
+  soProjIndex.projects.push(meta);
+  soProjIndex.currentId = meta.id;
+  const data = await soProjCapture();
+  await soProjWriteRecord(meta, data);
+  soProjLoadedId = meta.id;
+  try { await saveProjectDB(); await soSaveExtension(); } catch (e) {}
+  soProjMarkSaved();
+  soProjRenderList();
+  toast('Saved ' + meta.name);
+  return meta;
+}
+function soProjConfirmDiscard(action) {
+  if (!soProjDirty) return true;
+  return confirm('Unsaved changes. ' + action + ' anyway?');
+}
+async function soProjOpen(id) {
+  const meta = soProjIndex.projects.find(p => p.id === id);
+  if (!meta) return false;
+  if (soProjLoadedId === id && !soProjDirty) { soProjClosePanel(); return true; }
+  if (!soProjConfirmDiscard('Open ' + meta.name)) return false;
+  const rec = await soProjDbGet('proj:' + id);
+  if (!rec || !rec.data) { toast('Project data missing'); return false; }
+  const inJam = typeof SOJ !== 'undefined' && SOJ.session && SOJ.mode === 'live';
+  await soProjApply(rec.data);
+  soProjIndex.currentId = id;
+  soProjLoadedId = id;
+  await soProjSaveIndex();
+  soProjMarkSaved();
+  soProjRenderList();
+  soProjClosePanel();
+  toast('Opened ' + meta.name);
+  if (inJam) {
+    /* loaded music syncs to the room; samples/takes stay local */
+    if (typeof soJamPublishMusic === 'function') soJamPublishMusic();
+    toast('Jam: music synced to room. Samples and vocal takes stay on this device.');
+  }
+  return true;
+}
+async function soProjNew() {
+  if (!soProjConfirmDiscard('Start a new project')) return false;
+  const blank = {
+    host: { bpm: 140, swing: 8, pattern: Array(15).fill(0).map(() => Array(128).fill(0)),
+      sounds: Array(15).fill(0), pianoPattern: [], customBuffers: {}, chains: {} },
+    ext: { meta: [], instBuffers: {}, sampleBuffers: {},
+      voices: Object.assign({}, SO_TRACK_DEFAULT_VOICE), bend: {},
+      play: { magic: { on: false, type: 'auto' }, arp: {}, auto: { density: 0.5, tracks: {} } },
+      boards: {} },
+    extra: { timeSig: 4, patternLengthBars: 1,
+      offbeat: { enabled: false, sig: '3/4', steps: 12, track: 12, pattern: Array(32).fill(0) },
+      sections: { enabled: false, active: 0, bars: [2, 2, 2] },
+      key: 0, scale: 'Chromatic', littleHands: true, stayInKey: 'snap',
+      ambient: { on: false, preset: 0, density: 0.42, bright: 0.55, space: 0.6, prog: [0, 4, 5, 3],
+        layers: { pad: 1, melody: 1, bass: 1, air: 1 } },
+      fret: { instrument: 'guitar', tuning: 'Standard', capo: 0, voice: 'steel',
+        shape: [3, 2, 0, 0, 0, 3], record: false },
+      dj: { cross: 0, curve: 'smooth', master: 0.9, decks: {} },
+      tune: { amount: 0.8, speed: 0.7 }, mixer: {}, projectClips: {}, arrangement: [] },
+    booth: null,
+  };
+  await soProjApply(blank);
+  soProjIndex.currentId = null;
+  soProjLoadedId = null;
+  await soProjSaveIndex();
+  soProjSavedHash = '';
+  soProjDirty = false;
+  soProjDirtyUi();
+  soProjRenderList();
+  soProjClosePanel();
+  toast('New project');
+  return true;
+}
+async function soProjDuplicate(id) {
+  const meta = soProjIndex.projects.find(p => p.id === id);
+  const rec = await soProjDbGet('proj:' + id);
+  if (!meta || !rec) return;
+  const copy = { id: 'p' + soUid(), name: meta.name + ' copy', created: Date.now(),
+    modified: Date.now(), size: meta.size };
+  soProjIndex.projects.push(copy);
+  await soProjDbPut('proj:' + copy.id, { id: copy.id, name: copy.name, created: copy.created,
+    modified: copy.modified, data: rec.data });
+  await soProjSaveIndex();
+  soProjRenderList();
+  toast('Duplicated ' + meta.name);
+}
+async function soProjRename(id) {
+  const meta = soProjIndex.projects.find(p => p.id === id);
+  if (!meta) return;
+  const name = prompt('Project name', meta.name);
+  if (!name || !name.trim()) return;
+  meta.name = name.trim();
+  meta.modified = Date.now();
+  const rec = await soProjDbGet('proj:' + id);
+  if (rec) { rec.name = meta.name; rec.modified = meta.modified; await soProjDbPut('proj:' + id, rec); }
+  await soProjSaveIndex();
+  soProjDirtyUi();
+  soProjRenderList();
+}
+async function soProjDelete(id) {
+  const meta = soProjIndex.projects.find(p => p.id === id);
+  if (!meta) return;
+  if (!confirm('Delete project "' + meta.name + '"?')) return;
+  soProjIndex.projects = soProjIndex.projects.filter(p => p.id !== id);
+  if (soProjIndex.currentId === id) soProjIndex.currentId = null;
+  await soProjDbDel('proj:' + id);
+  await soProjSaveIndex();
+  soProjDirtyUi();
+  soProjRenderList();
+  toast('Deleted ' + meta.name);
+}
+/* export / import: JSON with base64 Float32 audio */
+function soProjEncode(v) {
+  if (v instanceof Float32Array) {
+    const bytes = new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 32768) {
+      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 32768));
+    }
+    return { __f32: btoa(bin) };
+  }
+  if (Array.isArray(v)) return v.map(soProjEncode);
+  if (v && typeof v === 'object') {
+    const out = {};
+    for (const k in v) out[k] = soProjEncode(v[k]);
+    return out;
+  }
+  return v;
+}
+function soProjDecode(v) {
+  if (Array.isArray(v)) return v.map(soProjDecode);
+  if (v && typeof v === 'object') {
+    if (typeof v.__f32 === 'string') {
+      const bin = atob(v.__f32);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new Float32Array(bytes.buffer);
+    }
+    const out = {};
+    for (const k in v) out[k] = soProjDecode(v[k]);
+    return out;
+  }
+  return v;
+}
+async function soProjExport(id) {
+  const meta = id ? soProjIndex.projects.find(p => p.id === id) : soProjCurrent();
+  let data, name;
+  if (meta && (!soProjDirty || meta.id !== soProjIndex.currentId)) {
+    const rec = await soProjDbGet('proj:' + meta.id);
+    if (!rec) { toast('Project data missing'); return null; }
+    data = rec.data; name = meta.name;
+  } else {
+    data = await soProjCapture();
+    name = meta ? meta.name : 'Untitled';
+  }
+  const file = { format: 'sounding-out-project', version: 1, name,
+    exported: new Date().toISOString(), data: soProjEncode(data) };
+  const blob = new Blob([JSON.stringify(file)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') + '.soundingout.json';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  toast('Exported ' + name + ' (' + soProjFmtSize(blob.size) + ')');
+  return blob.size;
+}
+async function soProjImportFile(file) {
+  let parsed;
+  try { parsed = JSON.parse(await file.text()); } catch (e) { toast('Not a project file'); return false; }
+  if (!parsed || parsed.format !== 'sounding-out-project' || !parsed.data) {
+    toast('Not a project file'); return false;
+  }
+  if (!soProjConfirmDiscard('Import and open')) return false;
+  const data = soProjDecode(parsed.data);
+  let name = (parsed.name || 'Imported').trim() || 'Imported';
+  if (soProjIndex.projects.some(p => p.name === name)) name += ' imported';
+  const meta = { id: 'p' + soUid(), name, created: Date.now(), modified: Date.now(), size: 0 };
+  soProjIndex.projects.push(meta);
+  await soProjWriteRecord(meta, data);
+  soProjIndex.currentId = meta.id;
+  await soProjSaveIndex();
+  await soProjApply(data);
+  soProjLoadedId = meta.id;
+  soProjMarkSaved();
+  soProjRenderList();
+  soProjClosePanel();
+  toast('Imported ' + name);
+  return true;
+}
+/* ---------- panel UI ---------- */
+function soProjClosePanel() {
+  const p = $('#soProjPanel');
+  if (p) p.classList.add('hidden');
+}
+function soProjRenderList() {
+  const wrap = $('#soProjList');
+  if (!wrap || !soProjIndex) return;
+  const sorted = soProjIndex.projects.slice().sort((a, b) => b.modified - a.modified);
+  if (!sorted.length) {
+    wrap.innerHTML = '<div class="text-xs text-zinc-500 py-3">No saved projects yet. Save this one.</div>';
+    return;
+  }
+  wrap.innerHTML = '';
+  sorted.forEach(meta => {
+    const row = document.createElement('div');
+    const isCur = meta.id === soProjIndex.currentId;
+    row.className = 'flex items-center gap-2 flex-wrap rounded-xl border px-3 py-2 ' +
+      (isCur ? 'border-emerald-700 bg-emerald-950/30' : 'border-zinc-800 bg-zinc-900/50');
+    const date = new Date(meta.modified).toLocaleDateString(undefined,
+      { month: 'short', day: 'numeric' }) + ' ' +
+      new Date(meta.modified).toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+    row.innerHTML =
+      '<div class="min-w-[120px] flex-1">' +
+        '<div class="text-sm font-medium truncate">' + soEsc(meta.name) +
+          (isCur ? ' <span class="text-[10px] text-emerald-400 uppercase">Current</span>' : '') + '</div>' +
+        '<div class="text-[11px] text-zinc-500">' + date + (meta.size ? ' · ' + soProjFmtSize(meta.size) : '') + '</div>' +
+      '</div>' +
+      '<button data-p-open class="h-8 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-medium">Open</button>' +
+      '<button data-p-dup class="h-8 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Duplicate</button>' +
+      '<button data-p-rename class="h-8 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Rename</button>' +
+      '<button data-p-export class="h-8 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Export</button>' +
+      '<button data-p-del class="h-8 px-2.5 rounded-lg bg-zinc-900 hover:bg-red-950 border border-zinc-800 text-xs text-red-400">Delete</button>';
+    wrap.appendChild(row);
+    row.querySelector('[data-p-open]').onclick = () => soProjOpen(meta.id);
+    row.querySelector('[data-p-dup]').onclick = () => soProjDuplicate(meta.id);
+    row.querySelector('[data-p-rename]').onclick = () => soProjRename(meta.id);
+    row.querySelector('[data-p-export]').onclick = () => soProjExport(meta.id);
+    row.querySelector('[data-p-del]').onclick = () => soProjDelete(meta.id);
+  });
+}
+async function soProjInit() {
+  soProjIndex = await soProjDbGet('proj-index');
+  if (!soProjIndex || !Array.isArray(soProjIndex.projects)) {
+    soProjIndex = { currentId: null, projects: [] };
+    /* migrate the old single autosave slot into a named project */
+    const host = await soProjDbGet('autosave');
+    const ext = await soProjDbGet('autosave-so');
+    if (host || ext) {
+      const data = {
+        host: host || { bpm: 140, swing: 8, pattern: [], sounds: [], pianoPattern: [], customBuffers: {}, chains: {} },
+        ext: ext || { meta: [], instBuffers: {}, voices: {}, bend: {}, play: null, boards: {} },
+        extra: { key: soKeyRoot, scale: $('#scale') ? $('#scale').value : 'Chromatic',
+          littleHands: soLittleHands, stayInKey: soStayInKey },
+        booth: await soProjCaptureBooth(),
+      };
+      const meta = { id: 'p' + soUid(), name: 'My Project', created: Date.now(),
+        modified: Date.now(), size: 0 };
+      soProjIndex.projects.push(meta);
+      soProjIndex.currentId = meta.id;
+      await soProjWriteRecord(meta, data);
+      toast('Saved work moved into My Project');
+    } else {
+      await soProjSaveIndex();
+    }
+  }
+  soProjMarkSaved();
+  soProjRenderList();
+}
+function soBuildProjects() {
+  const saveBtn = $('#savePreset'), loadBtn = $('#loadPreset');
+  if (!saveBtn || $('#soProjPanel')) return;
+  saveBtn.textContent = 'Save';
+  saveBtn.onclick = () => soProjSaveCurrent();
+  if (loadBtn) {
+    loadBtn.textContent = 'Projects';
+    loadBtn.onclick = () => {
+      const p = $('#soProjPanel');
+      p.classList.toggle('hidden');
+      soProjRenderList();
+    };
+  }
+  const nameEl = document.createElement('span');
+  nameEl.id = 'soProjName';
+  nameEl.className = 'text-xs text-zinc-400 font-medium truncate max-w-[140px]';
+  nameEl.textContent = 'Untitled';
+  saveBtn.parentNode.insertBefore(nameEl, saveBtn);
+  const panel = document.createElement('div');
+  panel.id = 'soProjPanel';
+  panel.className = 'hidden fixed inset-0 z-50 flex items-start sm:items-center justify-center p-3';
+  panel.style.background = 'rgba(0,0,0,0.65)';
+  panel.innerHTML =
+    '<div class="w-full max-w-[640px] max-h-[92vh] overflow-auto rounded-2xl bg-zinc-950 border border-zinc-800 p-3 sm:p-4">' +
+      '<div class="flex items-center gap-2 flex-wrap">' +
+        '<h3 class="font-semibold">Projects</h3><div class="flex-1"></div>' +
+        '<button id="soProjClose" class="h-8 w-8 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-sm" aria-label="Close">×</button>' +
+      '</div>' +
+      '<div class="flex items-center gap-2 flex-wrap mt-2.5">' +
+        '<button id="soProjNew" class="h-8 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-medium">New</button>' +
+        '<button id="soProjSave" class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium">Save</button>' +
+        '<button id="soProjSaveAs" class="h-8 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-medium">Save As</button>' +
+        '<button id="soProjImport" class="h-8 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-medium">Import file</button>' +
+        '<button id="soProjExportCur" class="h-8 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-medium">Export file</button>' +
+        '<input id="soProjFile" type="file" accept=".json,application/json" class="hidden">' +
+      '</div>' +
+      '<div id="soProjList" class="mt-3 space-y-2"></div>' +
+    '</div>';
+  document.body.appendChild(panel);
+  panel.addEventListener('click', e => { if (e.target === panel) soProjClosePanel(); });
+  $('#soProjClose').onclick = soProjClosePanel;
+  $('#soProjNew').onclick = () => soProjNew();
+  $('#soProjSave').onclick = () => soProjSaveCurrent();
+  $('#soProjSaveAs').onclick = () => soProjSaveAs();
+  $('#soProjExportCur').onclick = () => soProjExport(null);
+  const fileInput = $('#soProjFile');
+  $('#soProjImport').onclick = () => fileInput.click();
+  fileInput.onchange = e => {
+    if (e.target.files[0]) soProjImportFile(e.target.files[0]);
+    e.target.value = '';
+  };
+  panel.addEventListener('dragover', e => e.preventDefault());
+  panel.addEventListener('drop', e => {
+    e.preventDefault();
+    const f = e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) soProjImportFile(f);
+  });
+  document.addEventListener('keydown', e => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      soProjSaveCurrent();
+    }
+  });
+  setInterval(() => {
+    if (!soProjIndex) return;
+    const dirty = soProjHash() !== soProjSavedHash;
+    if (dirty !== soProjDirty) { soProjDirty = dirty; soProjDirtyUi(); }
+  }, 1200);
+  soProjInit();
+}
+SO.projects = {
+  list: () => soProjIndex ? soProjIndex.projects.map(p => Object.assign({}, p)) : [],
+  current: () => { const c = soProjCurrent(); return c ? Object.assign({}, c) : null; },
+  dirty: () => soProjDirty,
+  save: soProjSaveCurrent,
+  saveAs: soProjSaveAs,
+  open: soProjOpen,
+  newProject: soProjNew,
+  duplicate: soProjDuplicate,
+  rename: soProjRename,
+  remove: soProjDelete,
+  exportFile: soProjExport,
+  importFile: soProjImportFile,
+  capture: soProjCapture,
+  apply: soProjApply,
+};
+
 /* ================= Init ================= */
 soBuildSamplePanel();
 soBuildPianoControls();
@@ -7195,15 +7885,14 @@ soBuildAmbient();
 soBuildFretboard();
 soBuildDj();
 soBuildVocalBooth();
+soBuildProjects();
 soBuildLittleHands();
 soBuildTapTempo();
 soBuildScope();
 renderSampleList();
 soJamInit();
 soLoadSharedHash();
-const _soSaveBtn = $('#savePreset'), _soLoadBtn = $('#loadPreset');
-if (_soSaveBtn) _soSaveBtn.onclick = async () => { await saveProjectDB(); await soSaveExtension(); };
-if (_soLoadBtn) _soLoadBtn.onclick = async () => { await loadProjectDB(); await soLoadExtension(); };
+/* Save/Projects buttons wired by soBuildProjects */
 const _soRecMic = $('#recMicBtn');
 if (_soRecMic && _soRecMic.onclick) {
   const _soOrigRec = _soRecMic.onclick;
