@@ -1341,8 +1341,7 @@ $('#clearSeq').onclick=()=>{pattern.forEach(r=>r.fill(0));renderSequencer()};
 $('#randSeq').onclick=()=>{pattern.forEach(r=>r.fill(0));const probs=[0.32,0.22,0.38,0.18,0.14,0.12,0.07,0.16];for(let t=0;t<15;t++)for(let s=0;s<16;s++)pattern[t][s]=Math.random()<(probs[t]||0.1)?0.8:0;pattern[0][0]=0.8;renderSequencer()};
 $('#fillSeq').onclick=()=>{for(let s=0;s<16;s++)pattern[2][s]=s%2===0?0.8:0;renderSequencer()};
 
-$('#seqPreset').value = 'House';
-loadSeqPreset('House');
+$('#seqPreset').value = ''; // blank sequence on start — Load Starter / presets are opt-in
 
 $('#templateBtn').onclick = async () => { 
   await initAudio(); renderMixer(); 

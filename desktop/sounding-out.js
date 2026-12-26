@@ -7472,7 +7472,7 @@ async function soProjCapture() {
       key: soKeyRoot, scale: $('#scale') ? $('#scale').value : 'Chromatic',
       littleHands: soLittleHands, stayInKey: soStayInKey,
       ambient: Object.assign({}, soAmbient, { on: false }),
-      fret: Object.assign({}, soFret), dj: JSON.parse(JSON.stringify(soDjSettings)),
+      fret: Object.assign({}, soFret), dj: JSON.parse(JSON.stringify(soDjSettings)), band: JSON.parse(JSON.stringify(soBand)),
       tune: Object.assign({}, soTune), mixer,
       projectClips: JSON.parse(JSON.stringify(projectClips)),
       arrangement: JSON.parse(JSON.stringify(arrangement)),
@@ -7589,6 +7589,7 @@ async function soProjApply(data) {
   if (extra.stayInKey) soSetStayInKey(extra.stayInKey);
   if (extra.ambient) { Object.assign(soAmbient, extra.ambient); soAmbient.on = false; soAmbientPersist(); }
   if (extra.fret) { Object.assign(soFret, extra.fret); soFretPersist(); if (typeof soFretRender === 'function') soFretRender(); }
+  if (extra.band) { for (const k in soBand) if (extra.band[k]) Object.assign(soBand[k], extra.band[k]); soBandPersist(); if (typeof soBandRender === 'function') soBandRender(); }
   if (extra.dj) { soDjSettings = extra.dj; try { localStorage.setItem('so-dj', JSON.stringify(soDjSettings)); } catch (e) {} }
   if (extra.tune) { Object.assign(soTune, extra.tune); try { localStorage.setItem('so-autotune', JSON.stringify(soTune)); } catch (e) {} }
   projectClips = extra.projectClips || {};
@@ -8458,6 +8459,274 @@ SO.kit = {
   state: () => JSON.parse(JSON.stringify(soKit)),
 };
 
+/* ================= 15. Studio band followers =================
+   Rule-based accompanists — no AI, no API keys. They follow the key
+   and scale (header selectors), the tempo, a I–V–vi–IV chord walk
+   (or the fretboard shape's root when Follow changes is on), the
+   song sections' intensity, and the player's own energy (kit hits +
+   fretboard strums). All off by default; a few toggles each. */
+let soBand = {
+  drummer: { on: false, style: 'rock', follow: true, fills: true, complexity: 0.5 },
+  bass: { on: false, style: 'pulse', follow: true, complexity: 0.5 },
+  rhythm: { on: false, style: 'strum', complexity: 0.5 },
+  perc: { on: false, complexity: 0.5 },
+};
+try {
+  const saved = JSON.parse(localStorage.getItem('so-band') || '{}');
+  for (const k in soBand) if (saved[k]) Object.assign(soBand[k], saved[k]);
+} catch (e) {}
+const soBandLog = [];
+let soBandEnergy = 0, soBandLastKit = 0, soBandLastStrum = 0, soBandBar = 0, soBandAbsStep = 0;
+function soBandPersist() { try { localStorage.setItem('so-band', JSON.stringify(soBand)); } catch (e) {} }
+function soBandChord(step) {
+  // follow the fretboard shape's bass note when asked and a shape is held
+  if (soBand.bass.follow && typeof soFretPitches === 'function') {
+    const ps = soFretPitches().filter(p => p !== null);
+    const fretted = soFret.shape.some(f => f > 0);
+    if (ps.length && fretted) return { rootPc: ((Math.min(...ps) % 12) + 12) % 12, fromFret: true };
+  }
+  const iv = soScaleIntervals();
+  const deg = [0, 4, 5, 3][Math.floor(step / 16) % 4]; // I V vi IV
+  const ivAt = d => iv[((d % iv.length) + iv.length) % iv.length] + 12 * Math.floor(d / iv.length);
+  return { rootPc: ((soKeyRoot + ivAt(deg)) % 12 + 12) % 12, deg, ivAt };
+}
+function soBandChordTones(step, baseMidi) {
+  const iv = soScaleIntervals();
+  const ivAt = d => iv[((d % iv.length) + iv.length) % iv.length] + 12 * Math.floor(d / iv.length);
+  const chord = soBandChord(step);
+  if (chord.fromFret) {
+    // triad quality from the scale: root + scale third/fifth above the root pc
+    const rel = ((chord.rootPc - soKeyRoot) % 12 + 12) % 12;
+    let deg = iv.findIndex(v => v === rel);
+    if (deg < 0) deg = 0;
+    return [0, 2, 4].map(d => baseMidi + chord.rootPc + (ivAt(deg + d) - ivAt(deg)));
+  }
+  return [0, 2, 4].map(d => baseMidi + soKeyRoot + ivAt(chord.deg + d));
+}
+function soBandIntensity() {
+  let base = 0.8;
+  if (typeof sections !== 'undefined' && sections.enabled) {
+    base = [0.4, 0.7, 1][sections.active] || 0.8;
+  }
+  if (soBand.drummer.follow) base *= 0.55 + Math.min(0.75, soBandEnergy);
+  return soClamp(base, 0.1, 1.15);
+}
+const SO_BAND_GROOVES = {
+  // step -> [kick, snare, hat] velocities; ghost layer added by complexity
+  rock:    { kick: [0, 8, 10], snare: [4, 12], hat: '8', open: [14] },
+  funk:    { kick: [0, 3, 6, 10], snare: [4, 12, 15], hat: '16', open: [] },
+  jazz:    { kick: [0, 10], snare: [4, 12], hat: 'swing', open: [], ride: true },
+  hiphop:  { kick: [0, 7, 10], snare: [4, 12], hat: '8', open: [14] },
+  country: { kick: [0, 4, 8, 12], snare: [4, 12], hat: 'train', open: [] },
+  electro: { kick: [0, 4, 8, 12], snare: [4, 12], hat: 'off', open: [14] },
+};
+function soBandDrum(drumId, time, vel, step) {
+  const ti = soKitTrackIdx(drumId);
+  if (ti < 0) return;
+  playSound(ti, time, sounds[ti] || 0, soClamp(vel, 0.03, 1));
+  const pad = soKit.pads.find(p => p.sound === 'drum:' + drumId);
+  if (pad && audioCtx) setTimeout(() => soKitFlash(pad.id), Math.max(0, (time - audioCtx.currentTime) * 1000));
+  soBandLog.push({ who: 'drummer', drum: drumId, step, vel: Math.round(vel * 100) / 100 });
+  if (soBandLog.length > 400) soBandLog.splice(0, soBandLog.length - 400);
+}
+function soBandNote(who, track, midi, time, vel, len, step) {
+  playSynthNote(track, midi - 60, time, vel, len);
+  soBandLog.push({ who, track, midi, step, vel: Math.round(vel * 100) / 100 });
+  if (soBandLog.length > 400) soBandLog.splice(0, soBandLog.length - 400);
+}
+const _soBandScheduleStep = scheduleStep;
+scheduleStep = function (step, time, mode) {
+  _soBandScheduleStep(step, time, mode);
+  if (mode !== 'pattern' || !audioCtx) return;
+  const s16 = ((step % 16) + 16) % 16;
+  const absStep = soBandAbsStep++;
+  const bar = Math.floor(absStep / 16);
+  // player energy from kit hits + strums since last step
+  const kitNow = soKitHitLog.length, strumNow = soStrumLog.length;
+  const playerHits = Math.max(0, kitNow - soBandLastKit) + Math.max(0, strumNow - soBandLastStrum);
+  soBandLastKit = kitNow; soBandLastStrum = strumNow;
+  soBandEnergy = soBandEnergy * 0.94 + playerHits * 0.22;
+  const busy = playerHits >= 2; // duck: simplify under busy playing
+  const inten = soBandIntensity();
+  const D = soBand.drummer;
+  if (D.on) {
+    const g = SO_BAND_GROOVES[D.style] || SO_BAND_GROOVES.rock;
+    const cx = busy ? D.complexity * 0.4 : D.complexity;
+    const isFillBar = D.fills && bar % 4 === 3 && s16 >= 12;
+    if (isFillBar) {
+      soBandDrum(s16 % 2 ? 'tom' : 'snare', time, (0.45 + (s16 - 11) * 0.13) * inten, step);
+      if (s16 === 15) soBandLog.push({ who: 'drummer', drum: 'fill', step });
+    } else {
+      if (g.kick.includes(s16)) soBandDrum('kick', time, 0.95 * inten, step);
+      if (g.snare.includes(s16)) soBandDrum('snare', time, 0.9 * inten, step);
+      const hatId = g.ride ? 'ride' : 'chat';
+      const hatOn = g.hat === '16' ? true : g.hat === '8' ? s16 % 2 === 0 :
+        g.hat === 'off' ? s16 % 4 === 2 : g.hat === 'train' ? true :
+        g.hat === 'swing' ? (s16 % 4 === 0 || s16 % 4 === 3) : false;
+      if (hatOn) soBandDrum(hatId, time, (s16 % 4 === 0 ? 0.55 : 0.36) * inten, step);
+      if (g.open && g.open.includes(s16)) soBandDrum('ohat', time, 0.5 * inten, step);
+      // ghost snares + extra kick by complexity (deterministic per bar)
+      if (cx > 0.35 && (s16 === 7 || s16 === 15) && ((bar * 7 + s16) % 3 !== 0)) {
+        soBandDrum('snare', time, 0.22 * inten * cx, step);
+      }
+      if (cx > 0.65 && s16 === 14 && g.kick.indexOf(14) < 0) soBandDrum('kick', time, 0.6 * inten, step);
+      if (s16 === 0 && bar % 4 === 0 && bar !== soBandBar) soBandDrum('crash', time, 0.5 * inten, step);
+    }
+  }
+  if (s16 === 0) soBandBar = bar;
+  const B = soBand.bass;
+  if (B.on) {
+    const tones = soBandChordTones(absStep, 36); // root around C2
+    const root = tones[0], third = tones[1], fifth = tones[2];
+    const cx = busy ? B.complexity * 0.5 : B.complexity;
+    const play = (midi, vel, len) => soBandNote('bass', 'synth_bass', midi, time, vel * inten, len, step);
+    if (B.style === 'pulse') {
+      if (s16 % 4 === 0) play(root, 0.9, 3);
+      if (cx > 0.5 && s16 === 14) play(fifth, 0.6, 2);
+    } else if (B.style === 'walking') {
+      if (s16 % 4 === 0) play([root, third, fifth, root + 12][(s16 / 4) % 4], 0.85, 4);
+    } else if (B.style === 'funk') {
+      if ([0, 3, 6, 10, 12].includes(s16)) play(s16 === 10 ? root + 12 : root, 0.9, 2);
+      if (cx > 0.6 && s16 === 14) play(fifth, 0.65, 2);
+    } else { // octave bounce
+      if (s16 % 2 === 0) play(s16 % 4 === 0 ? root : root + 12, 0.8, 2);
+    }
+  }
+  const R = soBand.rhythm;
+  if (R.on) {
+    const tones = soBandChordTones(absStep, 60);
+    const cx = busy ? R.complexity * 0.5 : R.complexity;
+    const stab = (vel, len, spread) => tones.forEach((m, i) =>
+      soBandNote('rhythm', 'synth_pluck', m, time + (spread ? i * 0.012 : 0), vel * inten, len, step));
+    if (R.style === 'strum') {
+      if (s16 === 0 || s16 === 8) stab(0.5, 6, true);
+      if (cx > 0.45 && (s16 === 6 || s16 === 14)) stab(0.38, 3, true);
+    } else if (R.style === 'stabs') {
+      if ([0, 3, 6, 10, 12].includes(s16)) stab(0.45, 2, false);
+    } else { // arpeggio comp
+      if (s16 % 2 === 0) {
+        const m = tones[(s16 / 2) % tones.length] + (s16 >= 8 ? 12 : 0);
+        soBandNote('rhythm', 'synth_pluck', m, time, 0.45 * inten, 2, step);
+      }
+    }
+  }
+  if (soBand.perc.on) {
+    const cx = soBand.perc.complexity;
+    if (cx > 0.6 ? true : s16 % 2 === 0) {
+      soBandDrum('shaker', time, (s16 % 4 === 0 ? 0.4 : 0.26) * inten, step);
+    }
+    if (s16 === 4 || s16 === 12) soBandDrum('clave', time, 0.3 * inten, step);
+  }
+};
+function soBandCard(id, title, styles, extra) {
+  const cfg = soBand[id];
+  return '<div class="rounded-2xl border border-zinc-900 bg-zinc-950/70 p-3 space-y-2">' +
+    '<div class="flex items-center gap-2">' +
+      '<button data-band-on="' + id + '" aria-pressed="' + cfg.on + '" class="h-8 px-3 rounded-lg text-xs font-bold ' +
+        (cfg.on ? 'bg-emerald-600 text-white' : 'bg-zinc-900 border border-zinc-800 text-zinc-400') + '">' + title + '</button>' +
+      (styles ? '<select data-band-style="' + id + '" class="h-8 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
+        styles.map(([v, l]) => '<option value="' + v + '"' + (cfg.style === v ? ' selected' : '') + '>' + l + '</option>').join('') + '</select>' : '') +
+    '</div>' +
+    '<label class="flex items-center gap-2 text-xs text-zinc-400">Complexity ' +
+      '<input data-band-cx="' + id + '" type="range" min="0" max="100" value="' + Math.round(cfg.complexity * 100) + '" class="flex-1 accent-emerald-500"></label>' +
+    (extra || '') +
+  '</div>';
+}
+function soBuildBand() {
+  if ($('#tab-band')) return;
+  // Key + scale pinned in the header, always visible
+  const keySel = $('#soKey'), scaleSel = $('#scale');
+  const navEl = document.querySelector('header nav');
+  const headerRow = navEl ? navEl.closest('div') : document.querySelector('header > div');
+  if (keySel && scaleSel && headerRow) {
+    const wrap = document.createElement('div');
+    wrap.id = 'soHeaderKey';
+    wrap.className = 'flex items-center gap-1 shrink-0';
+    wrap.style.cssText = 'display:flex;align-items:center;gap:4px;flex-shrink:0';
+    const lbl = document.createElement('span');
+    lbl.textContent = 'Key';
+    lbl.className = 'text-[11px] text-zinc-500 uppercase tracking-wide';
+    keySel.className = 'h-7 px-1.5 rounded-lg bg-zinc-900 border border-zinc-800 text-xs';
+    scaleSel.className = 'h-7 px-1.5 rounded-lg bg-zinc-900 border border-zinc-800 text-xs'; scaleSel.style.maxWidth = '92px'; keySel.style.width = '54px';
+    wrap.appendChild(lbl); wrap.appendChild(keySel); wrap.appendChild(scaleSel);
+    headerRow.insertBefore(wrap, headerRow.firstChild);
+    if (navEl) { navEl.style.overflowX = 'auto'; navEl.style.minWidth = '110px'; navEl.style.flex = '1'; navEl.style.scrollbarWidth = 'none'; }
+  }
+  const kitBtn = document.querySelector('[data-tab="kit"]');
+  const btn = document.createElement('button');
+  btn.className = 'tab-btn px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-200 transition';
+  btn.dataset.tab = 'band';
+  btn.textContent = 'Band';
+  if (kitBtn) kitBtn.after(btn);
+  const section = document.createElement('section');
+  section.id = 'tab-band';
+  section.className = 'tab-panel absolute inset-0 overflow-auto hidden';
+  section.innerHTML =
+    '<div class="p-3 max-w-3xl mx-auto space-y-3">' +
+      '<div class="flex items-center gap-2"><h2 class="text-sm font-semibold text-zinc-300 uppercase tracking-wider">Studio Band</h2>' +
+      '<span id="soBandChord" class="text-xs mono text-zinc-500"></span></div>' +
+      '<div class="grid sm:grid-cols-2 gap-3" id="soBandCards"></div>' +
+    '</div>';
+  (document.querySelector('main') || document.body).appendChild(section);
+  btn.onclick = () => {
+    document.querySelectorAll('.tab-btn').forEach(x => x.classList.remove('active', 'bg-zinc-800', 'text-white'));
+    btn.classList.add('active', 'bg-zinc-800', 'text-white');
+    document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
+    section.classList.remove('hidden');
+    soActiveTab = 'band';
+    soBandRender();
+  };
+  soBandRender();
+}
+function soBandRender() {
+  const cards = $('#soBandCards');
+  if (!cards) return;
+  const tog = (id, key, label) =>
+    '<label class="flex items-center gap-2 text-xs text-zinc-400"><input type="checkbox" data-band-tog="' + id + ':' + key + '"' +
+    (soBand[id][key] ? ' checked' : '') + '> ' + label + '</label>';
+  cards.innerHTML =
+    soBandCard('drummer', 'Studio Drummer',
+      [['rock', 'Rock'], ['funk', 'Funk'], ['jazz', 'Jazz'], ['hiphop', 'Hip-hop'], ['country', 'Country train'], ['electro', 'Electronic']],
+      tog('drummer', 'follow', 'Follow my energy') + tog('drummer', 'fills', 'Fills')) +
+    soBandCard('bass', 'Bass Player',
+      [['pulse', 'Root pulse'], ['walking', 'Walking'], ['funk', 'Funk'], ['octave', 'Octave bounce']],
+      tog('bass', 'follow', 'Follow fretboard changes')) +
+    soBandCard('rhythm', 'Rhythm',
+      [['strum', 'Strum'], ['stabs', 'Stabs'], ['arp', 'Arpeggio']]) +
+    soBandCard('perc', 'Percussion', null);
+  cards.querySelectorAll('[data-band-on]').forEach(b => b.onclick = () => {
+    const id = b.dataset.bandOn;
+    soBand[id].on = !soBand[id].on;
+    soBandPersist(); soBandRender();
+    if (soBand[id].on && !isPlaying) toast('Band ready — press Play');
+  });
+  cards.querySelectorAll('[data-band-style]').forEach(s => s.onchange = () => {
+    soBand[s.dataset.bandStyle].style = s.value; soBandPersist();
+  });
+  cards.querySelectorAll('[data-band-cx]').forEach(s => s.oninput = () => {
+    soBand[s.dataset.bandCx].complexity = s.value / 100; soBandPersist();
+  });
+  cards.querySelectorAll('[data-band-tog]').forEach(c => c.onchange = () => {
+    const [id, key] = c.dataset.bandTog.split(':');
+    soBand[id][key] = c.checked; soBandPersist();
+  });
+  const chordEl = $('#soBandChord');
+  if (chordEl) {
+    const tones = soBandChordTones(0, 60);
+    chordEl.textContent = soChordName(tones) + ' · ' + SO_NOTES12[soKeyRoot] + ' ' +
+      ($('#scale') ? $('#scale').value : '');
+  }
+}
+SO.band = {
+  state: () => JSON.parse(JSON.stringify(soBand)),
+  set: (id, patch) => { Object.assign(soBand[id], patch); soBandPersist(); soBandRender(); },
+  log: () => soBandLog.slice(),
+  clearLog: () => { soBandLog.length = 0; },
+  chordTones: step => soBandChordTones(step || 0, 60),
+  energy: () => soBandEnergy,
+  intensity: soBandIntensity,
+};
+
 /* ================= Init ================= */
 soBuildSamplePanel();
 soBuildPianoControls();
@@ -8471,6 +8740,7 @@ soBuildAutoTune();
 soBuildAmbient();
 soBuildFretboard();
 soBuildKit();
+soBuildBand();
 soBuildDj();
 soBuildVocalBooth();
 soBuildProjects();
