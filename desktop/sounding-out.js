@@ -4370,7 +4370,7 @@ const SO_CHORD_SHAPES = {
     'Cadd9': [0, 3, 0, 0], 'F': [1, 3, 3, 2], 'Bm': [7, 9, 9, 7],
   },
 };
-let soFret = { instrument: 'guitar', tuning: 'Standard', capo: 0, voice: 'steel', shape: [3, 2, 0, 0, 0, 3], record: false };
+let soFret = { instrument: 'guitar', tuning: 'Standard', capo: 0, voice: 'steel', shape: [3, 2, 0, 0, 0, 3], record: false, windowFrets: 5, position: 1 };
 try { Object.assign(soFret, JSON.parse(localStorage.getItem('so-fretboard') || '{}')); } catch (e) {}
 const soStrumLog = [];
 const soPluckCache = {};
@@ -4382,7 +4382,7 @@ function soFretOpenStrings() {
 }
 function soFretPitches() {
   const open = soFretOpenStrings();
-  return soFret.shape.map((f, i) => {
+  return soFretEffectiveShape().map((f, i) => {
     if (f < 0 || i >= open.length) return null;
     return open[i] + Math.max(f, soFret.capo);
   });
@@ -4401,6 +4401,8 @@ function soApplyShape(name) {
     shape = shape.map((f, i) => f < 0 ? -1 : f + (std[i] - alt[i]));
   }
   soFret.shape = shape.map(f => f > 0 ? f + soFret.capo : f);
+  const posFrets = soFret.shape.filter(f => f > 0);
+  soFret.position = posFrets.length && Math.min(...posFrets) > 2 ? Math.min(...posFrets) : 1;
   soFretPersist(); soFretRender();
   return true;
 }
@@ -4415,6 +4417,7 @@ function soShiftFret(d) {
     return false;
   }
   soFret.shape = eff.map(e => e === null ? -1 : (e + d > capo ? e + d : 0));
+  soFret.position = Math.max(1, soFretPosition() + d);
   soFretPersist(); soFretRender();
   return true;
 }
@@ -4425,7 +4428,7 @@ function soFretShapeRow() {
   shapeRow.innerHTML = '';
   Object.keys(SO_CHORD_SHAPES[soFret.instrument] || {}).forEach(name => {
     const b = document.createElement('button');
-    b.className = 'h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs';
+    b.className = 'h-7 px-2.5 shrink-0 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs';
     b.textContent = name;
     b.dataset.shape = name;
     b.onclick = () => soApplyShape(name);
@@ -4433,7 +4436,7 @@ function soFretShapeRow() {
   });
   [['Shift −', -1], ['Shift +', 1]].forEach(([label, d]) => {
     const b = document.createElement('button');
-    b.className = 'h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs';
+    b.className = 'h-7 px-2.5 shrink-0 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs';
     b.textContent = label;
     b.dataset.shift = d;
     b.onclick = () => soShiftFret(d);
@@ -4517,6 +4520,47 @@ async function soPluck(midi, velocity, stringIdx) {
     }
   }
 }
+/* ---- Vertical neck + sound hole (Kyle reference, Dec 26 2026) ----
+   Phone-first: header chips per string, a 3/4/5-fret window of big
+   circle targets filling the top, strings running continuously into
+   the sound hole at the bottom for strumming/picking. Multi-touch
+   chord grips: held fingers count while held, a quick tap latches.
+   Slide the fret-number rail (or two-finger slide on the neck) to
+   shift position; the shape transposes with the window, open/muted
+   strings stay as they are. */
+const soFretHeld = new Map();   // pointerId -> {si, fret, t0, cell, moved}
+const soFretRing = {};          // stringIdx -> performance.now() of last pluck
+let soFretGeom = null;
+function soFretWindow() { return [3, 4, 5].includes(soFret.windowFrets) ? soFret.windowFrets : 5; }
+function soFretPosition() {
+  const max = 16 - soFretWindow();
+  return soClamp(Math.round(soFret.position || 1), 1, max);
+}
+function soFretEffectiveShape() {
+  const eff = soFret.shape.slice();
+  for (const h of soFretHeld.values()) {
+    if (h.si < eff.length) eff[h.si] = eff[h.si] > 0 ? Math.max(eff[h.si], h.fret) : h.fret;
+  }
+  return eff;
+}
+function soFretSetPosition(p, transpose) {
+  const win = soFretWindow(), max = 16 - win;
+  let next = soClamp(Math.round(p), 1, max);
+  const cur = soFretPosition();
+  let d = next - cur;
+  if (transpose && d !== 0) {
+    // keep every fretted note on the neck (<=15)
+    const fretted = soFret.shape.filter(f => f > 0);
+    if (fretted.length) {
+      d = soClamp(d, 1 - Math.min(...fretted), 15 - Math.max(...fretted));
+      next = cur + d;
+      if (d !== 0) soFret.shape = soFret.shape.map(f => f > 0 ? f + d : f);
+    }
+  }
+  soFret.position = next;
+  soFretPersist(); soFretRender();
+  return next;
+}
 function soBuildFretboard() {
   if ($('#tab-fret')) return;
   const tabBtns = document.querySelectorAll('.tab-btn');
@@ -4529,10 +4573,10 @@ function soBuildFretboard() {
   else if (tabBtns.length) tabBtns[tabBtns.length - 1].after(btn);
   const section = document.createElement('section');
   section.id = 'tab-fret';
-  section.className = 'tab-panel absolute inset-0 overflow-auto hidden';
+  section.className = 'tab-panel absolute inset-0 overflow-hidden hidden';
   section.innerHTML =
-    '<div class="p-3 sm:p-4 max-w-5xl mx-auto space-y-3">' +
-      '<div class="flex flex-wrap items-center gap-2">' +
+     '<div class="h-full flex flex-col max-w-[640px] mx-auto p-2 gap-1.5" style="height:100%;display:flex;flex-direction:column;max-width:640px;margin:0 auto;padding:8px;gap:6px;box-sizing:border-box">' +
+       '<div class="flex items-center gap-1.5 overflow-x-auto" style="display:flex;align-items:center;gap:6px;overflow-x:auto;scrollbar-width:none">' +
         '<select id="soFretInst" class="h-8 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
           Object.entries(SO_FRET_INSTRUMENTS).map(([k, v]) => '<option value="' + k + '">' + v.label + '</option>').join('') + '</select>' +
         '<select id="soFretTuning" class="h-8 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
@@ -4543,15 +4587,19 @@ function soBuildFretboard() {
           '<button id="soCapoMinus" class="w-7 h-7 rounded-lg bg-zinc-900 border border-zinc-800">−</button>' +
           '<span id="soCapoVal" class="mono w-4 text-center text-zinc-200">0</span>' +
           '<button id="soCapoPlus" class="w-7 h-7 rounded-lg bg-zinc-900 border border-zinc-800">+</button></label>' +
+        '<div class="flex rounded-lg border border-zinc-800 overflow-hidden" id="soFretWin">' +
+          [3, 4, 5].map(n => '<button data-win="' + n + '" class="w-8 h-8 text-xs bg-zinc-900">' + n + '</button>').join('') +
+        '</div>' +
         '<button id="soFretRecord" aria-pressed="false" class="h-8 px-3 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">Record</button>' +
-        '<div class="flex-1"></div>' +
+         '<span id="soFretPos" class="text-[11px] mono text-zinc-500"></span>' +
         '<div id="soChordName" class="text-xl font-bold mono"></div>' +
         '<span id="soChordKey" class="text-[11px] px-2 py-0.5 rounded-full border border-zinc-800 text-zinc-500"></span>' +
       '</div>' +
-      '<div id="soShapeRow" class="flex flex-wrap gap-1.5"></div>' +
-      '<div id="soNeckWrap" class="overflow-x-auto rounded-2xl border border-zinc-900 bg-zinc-950/70">' +
-        '<div id="soNeck" class="relative" style="min-width:760px"></div></div>' +
-      '<canvas id="soSoundHole" class="w-full rounded-2xl border border-zinc-900 bg-zinc-950/70" height="170" style="touch-action:none"></canvas>' +
+       '<div id="soShapeRow" class="flex gap-1.5 overflow-x-auto pb-0.5" style="display:flex;gap:6px;overflow-x:auto;scrollbar-width:none"></div>' +
+       '<div id="soFretChips" class="flex gap-1.5" style="display:flex;gap:6px;padding-right:38px"></div>' +
+       '<div class="flex-1 min-h-0 rounded-2xl border border-zinc-900 bg-black overflow-hidden" style="flex:1;min-height:0;border-radius:16px;background:#000;overflow:hidden">' +
+         '<canvas id="soFretCanvas" class="w-full h-full block" style="width:100%;height:100%;display:block;touch-action:none"></canvas>' +
+      '</div>' +
     '</div>';
   const main = document.querySelector('main') || document.body;
   main.appendChild(section);
@@ -4562,7 +4610,6 @@ function soBuildFretboard() {
     section.classList.remove('hidden');
     soActiveTab = 'fret';
     soFretRender();
-    soHoleDraw();
   };
   $('#soFretInst').value = soFret.instrument;
   $('#soFretTuning').value = soFret.tuning;
@@ -4571,12 +4618,19 @@ function soBuildFretboard() {
     soFret.instrument = e.target.value;
     const n = SO_FRET_INSTRUMENTS[soFret.instrument].strings.length;
     soFret.shape = new Array(n).fill(0);
-    soFretPersist(); soFretShapeRow(); soFretRender(); soHoleDraw();
+    soFret.position = 1;
+    soFretHeld.clear();
+    soFretPersist(); soFretShapeRow(); soFretRender();
   };
   $('#soFretTuning').onchange = e => { soFret.tuning = e.target.value; soFretPersist(); soFretRender(); };
   $('#soFretVoice').onchange = e => { soFret.voice = e.target.value; soFretPersist(); };
   $('#soCapoMinus').onclick = () => { soFret.capo = Math.max(0, soFret.capo - 1); soFretPersist(); soFretRender(); };
   $('#soCapoPlus').onclick = () => { soFret.capo = Math.min(7, soFret.capo + 1); soFretPersist(); soFretRender(); };
+  document.querySelectorAll('#soFretWin [data-win]').forEach(b => b.onclick = () => {
+    soFret.windowFrets = +b.dataset.win;
+    soFret.position = soFretPosition();
+    soFretPersist(); soFretRender();
+  });
   $('#soFretRecord').onclick = e => {
     soFret.record = !soFret.record;
     e.target.setAttribute('aria-pressed', String(soFret.record));
@@ -4586,12 +4640,26 @@ function soBuildFretboard() {
   };
   if (soFret.record) $('#soFretRecord').click(), soFret.record = true;
   soFretShapeRow();
-  soHoleInit();
+  soFretCanvasInit();
   soFretRender();
 }
+function soFretGeometry() {
+  const cv = $('#soFretCanvas');
+  if (!cv) return null;
+  const w = cv.clientWidth, h = cv.clientHeight;
+  if (!w || !h) return null;
+  const n = SO_FRET_INSTRUMENTS[soFret.instrument].strings.length;
+  const railW = 38, neckW = w - railW;
+  const neckH = Math.round(h * 0.64), holeH = h - neckH;
+  const win = soFretWindow(), rowH = neckH / win;
+  const pad = neckW / n;
+  const stringX = i => (i + 0.5) * pad;
+  soFretGeom = { w, h, n, railW, neckW, neckH, holeH, win, rowH, pad, stringX, pos: soFretPosition() };
+  return soFretGeom;
+}
 function soFretRender() {
-  const neck = $('#soNeck');
-  if (!neck) return;
+  const cv = $('#soFretCanvas');
+  if (!cv) return;
   const inst = SO_FRET_INSTRUMENTS[soFret.instrument];
   const nStrings = inst.strings.length;
   if (soFret.shape.length !== nStrings) soFret.shape = new Array(nStrings).fill(0);
@@ -4604,152 +4672,256 @@ function soFretRender() {
   keyBadge.textContent = inKey ? 'in key' : 'out of key';
   keyBadge.className = 'text-[11px] px-2 py-0.5 rounded-full border ' +
     (inKey ? 'border-emerald-800 text-emerald-400' : 'border-zinc-800 text-zinc-500');
-  const FRETS = 15, cellW = 46, rowH = 34, labelW = 64;
-  neck.style.height = (rowH * (nStrings + 1) + 8) + 'px';
-  neck.style.minWidth = (labelW + FRETS * cellW + 16) + 'px';
-  let html = '';
-  for (let f = 1; f <= FRETS; f++) {
-    html += '<div class="absolute text-[10px] mono text-zinc-600 text-center" style="left:' + (labelW + (f - 1) * cellW) + 'px;width:' + cellW + 'px;top:2px">' + f + '</div>';
-    if ([3, 5, 7, 9, 15].includes(f)) {
-      html += '<div class="absolute w-2.5 h-2.5 rounded-full bg-zinc-800" style="left:' + (labelW + (f - 0.5) * cellW - 5) + 'px;top:' + (rowH * (nStrings / 2 + 0.5)) + 'px"></div>';
-    }
-    if (f === 12) {
-      html += '<div class="absolute w-2.5 h-2.5 rounded-full bg-zinc-800" style="left:' + (labelW + 11.5 * cellW - 5) + 'px;top:' + (rowH * 1.8) + 'px"></div>' +
-              '<div class="absolute w-2.5 h-2.5 rounded-full bg-zinc-800" style="left:' + (labelW + 11.5 * cellW - 5) + 'px;top:' + (rowH * (nStrings - 0.2)) + 'px"></div>';
-    }
-  }
-  if (soFret.capo > 0) {
-    html += '<div class="absolute bg-amber-500/80 rounded" title="Capo ' + soFret.capo + '" style="left:' + (labelW + (soFret.capo - 1) * cellW + cellW - 7) + 'px;width:7px;top:' + rowH + 'px;height:' + (rowH * nStrings) + 'px"></div>';
-  }
-  // rows: high string on top
-  for (let row = 0; row < nStrings; row++) {
-    const si = nStrings - 1 - row;
-    const y = rowH * (row + 1);
-    const f = soFret.shape[si];
-    html += '<button data-open="' + si + '" class="absolute h-7 rounded-lg border text-xs mono ' +
-      (f < 0 ? 'bg-red-950 border-red-900 text-red-300' : 'bg-zinc-900 border-zinc-800 text-zinc-300') +
-      '" style="left:6px;width:52px;top:' + (y + 3) + 'px">' + inst.names[si] + ' ' + (f < 0 ? '×' : f === 0 ? '○' : f) + '</button>';
-    html += '<div class="absolute bg-zinc-700" style="left:' + labelW + 'px;right:8px;top:' + (y + rowH / 2) + 'px;height:' + (1 + (nStrings - si) * 0.35) + 'px"></div>';
-    for (let fret = 1; fret <= FRETS; fret++) {
-      const active = f === fret;
-      html += '<button data-string="' + si + '" data-fret="' + fret + '" aria-label="string ' + (si + 1) + ' fret ' + fret +
-        '" class="absolute rounded-full border ' +
-        (active ? 'bg-emerald-500 border-emerald-300' : 'bg-transparent border-zinc-800/60 hover:border-zinc-600') +
-        '" style="left:' + (labelW + (fret - 0.5) * cellW - 11) + 'px;width:22px;height:22px;top:' + (y + rowH / 2 - 11) + 'px"></button>';
-      html += '<div class="absolute bg-zinc-800" style="left:' + (labelW + fret * cellW) + 'px;width:2px;top:' + rowH + 'px;height:' + (rowH * nStrings) + 'px"></div>';
-    }
-  }
-  neck.innerHTML = html;
-  neck.querySelectorAll('[data-open]').forEach(b => b.onclick = () => {
-    const si = +b.dataset.open;
-    soFret.shape[si] = soFret.shape[si] < 0 ? 0 : -1;
-    soFretPersist(); soFretRender();
+  const pos = soFretPosition();
+  const ord = pos === 1 ? '1st' : pos === 2 ? '2nd' : pos === 3 ? '3rd' : pos + 'th';
+  $('#soFretPos').textContent = ord + ' position';
+  document.querySelectorAll('#soFretWin [data-win]').forEach(b => {
+    const on = +b.dataset.win === soFretWindow();
+    b.className = 'w-8 h-8 text-xs ' + (on ? 'bg-emerald-600 text-white' : 'bg-zinc-900 text-zinc-400');
   });
-  neck.querySelectorAll('[data-string]').forEach(b => {
-    b.addEventListener('pointerdown', e => {
-      e.preventDefault();
-      const si = +b.dataset.string, fret = +b.dataset.fret;
-      soFret.shape[si] = soFret.shape[si] === fret ? 0 : fret;
+  // header chips: string name + fretted fret / O open / X muted; tap toggles mute
+  const eff = soFretEffectiveShape();
+  const chips = $('#soFretChips');
+  chips.innerHTML = '';
+  for (let si = 0; si < nStrings; si++) {
+    const f = eff[si];
+    const chip = document.createElement('button');
+    chip.dataset.chip = si;
+    chip.className = 'flex-1 h-11 rounded-xl border mono leading-tight ' +
+      (f < 0 ? 'bg-red-950/60 border-red-900 text-red-300' :
+       f > 0 ? 'bg-zinc-800 border-emerald-700 text-zinc-100' : 'bg-zinc-900 border-zinc-800 text-zinc-300');
+    chip.innerHTML = '<span class="block text-[13px]">' + inst.names[si] + '</span>' +
+      '<span class="block text-[12px] ' + (f > 0 ? 'text-emerald-400' : 'text-zinc-500') + '">' +
+      (f < 0 ? 'X' : f === 0 ? 'O' : f) + '</span>';
+    chip.onclick = () => {
+      soFret.shape[si] = soFret.shape[si] < 0 ? 0 : -1;
       soFretPersist(); soFretRender();
-      const p = soFretPitches()[si];
-      if (p !== null && soFret.shape[si] > 0) soPluck(p, 0.5, si);
-    });
-  });
+    };
+    chips.appendChild(chip);
+  }
+  soFretDraw();
 }
-/* sound hole: swipe across strings to strum, tap to pick */
 const soHoleVibe = {};
-function soHoleInit() {
-  const cv = $('#soSoundHole');
-  if (!cv || cv._init) return;
-  cv._init = true;
-  let last = null, crossed = new Set();
-  const pos = e => {
-    const r = cv.getBoundingClientRect();
-    return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, t: performance.now() };
-  };
-  const stringAtY = y => {
-    const n = SO_FRET_INSTRUMENTS[soFret.instrument].strings.length;
-    const idx = Math.floor(y * n);
-    return idx >= 0 && idx < n ? n - 1 - idx : null; // top row = high string
-  };
-  cv.addEventListener('pointerdown', e => {
-    cv.setPointerCapture(e.pointerId);
-    last = pos(e);
-    crossed = new Set();
-    const si = stringAtY(last.y);
-    if (si !== null) {
-      crossed.add(si);
-      const p = soFretPitches()[si];
-      if (p !== null) { soPluck(p, 0.65, si); soHoleVibe[si] = 1; }
-    }
-    soHoleDraw();
-  });
-  cv.addEventListener('pointermove', e => {
-    if (!last) return;
-    const cur = pos(e);
-    const dt = Math.max(1, cur.t - last.t);
-    const speed = Math.abs(cur.y - last.y) / dt * 1000; // fraction/sec
-    const vel = soClamp(0.3 + speed * 0.55, 0.3, 1);
-    const n = SO_FRET_INSTRUMENTS[soFret.instrument].strings.length;
-    const from = Math.floor(last.y * n), to = Math.floor(cur.y * n);
-    const step = to > from ? 1 : -1;
-    for (let row = from + step; step > 0 ? row <= to : row >= to; row += step) {
-      if (row < 0 || row >= n) continue;
-      const si = n - 1 - row;
-      if (crossed.has(si)) continue;
-      crossed.add(si);
-      const p = soFretPitches()[si];
-      if (p !== null) { soPluck(p, vel, si); soHoleVibe[si] = vel; }
-    }
-    last = cur;
-    soHoleDraw();
-  });
-  const end = () => { last = null; };
-  cv.addEventListener('pointerup', end);
-  cv.addEventListener('pointercancel', end);
-}
-function soHoleDraw() {
-  const cv = $('#soSoundHole');
+function soFretDraw() {
+  const cv = $('#soFretCanvas');
   if (!cv) return;
+  const g = soFretGeometry();
+  if (!g) return;
   const dpr = Math.min(2, window.devicePixelRatio || 1);
-  const w = cv.clientWidth || 600, h = 170;
-  if (cv.width !== w * dpr) { cv.width = w * dpr; cv.height = h * dpr; }
+  if (cv.width !== Math.round(g.w * dpr) || cv.height !== Math.round(g.h * dpr)) {
+    cv.width = Math.round(g.w * dpr); cv.height = Math.round(g.h * dpr);
+  }
   const x = cv.getContext('2d');
   x.setTransform(dpr, 0, 0, dpr, 0, 0);
-  x.clearRect(0, 0, w, h);
-  x.beginPath();
-  x.arc(w / 2, h / 2, Math.min(w, h) * 0.42, 0, Math.PI * 2);
-  x.fillStyle = '#09090b'; x.fill();
-  x.strokeStyle = '#3f3f46'; x.lineWidth = 3; x.stroke();
+  x.clearRect(0, 0, g.w, g.h);
+  x.fillStyle = '#000'; x.fillRect(0, 0, g.w, g.h);
   const inst = SO_FRET_INSTRUMENTS[soFret.instrument];
-  const n = inst.strings.length;
+  const eff = soFretEffectiveShape();
   const pitches = soFretPitches();
-  for (let row = 0; row < n; row++) {
-    const si = n - 1 - row;
-    const y = (row + 0.5) / n * h;
-    const vibe = (soHoleVibe[si] || 0) * 3;
-    x.beginPath();
-    for (let px = 12; px <= w - 12; px += 8) {
-      const off = Math.sin(px / 26 + performance.now() / 28) * vibe * Math.sin(Math.PI * px / w);
-      px === 12 ? x.moveTo(px, y + off) : x.lineTo(px, y + off);
+  const heldCells = new Set([...soFretHeld.values()].map(hd => hd.si + ':' + hd.fret));
+  // sound hole (body, bottom)
+  const holeCx = g.neckW / 2, holeCy = g.neckH + g.holeH / 2;
+  const holeR = Math.min(g.neckW * 0.44, g.holeH * 0.47);
+  x.beginPath(); x.arc(holeCx, holeCy, holeR, 0, Math.PI * 2);
+  x.fillStyle = '#050505'; x.fill();
+  x.strokeStyle = '#3f3f46'; x.lineWidth = 3; x.stroke();
+  // fret wires + inlays + numbers rail
+  for (let r = 0; r < g.win; r++) {
+    const fret = g.pos + r, yTop = r * g.rowH, yMid = yTop + g.rowH / 2;
+    if ([3, 5, 7, 9, 15].includes(fret) || fret === 12) {
+      const dots = fret === 12 ? [0.32, 0.68] : [0.5];
+      x.fillStyle = '#27272a';
+      for (const fx of dots) {
+        x.beginPath(); x.arc(g.neckW * fx, yMid, 7, 0, Math.PI * 2); x.fill();
+      }
     }
-    x.strokeStyle = pitches[si] === null ? '#52525b' : '#d4d4d8';
-    x.lineWidth = 1 + (n - si) * 0.4;
-    x.stroke();
-    x.fillStyle = '#a1a1aa';
-    x.font = '11px monospace';
-    x.fillText(inst.names[si], 14, y - 4);
+    x.strokeStyle = '#3f3f46'; x.lineWidth = (g.pos === 1 && r === 0) ? 5 : 2;
+    x.beginPath(); x.moveTo(6, yTop + g.rowH); x.lineTo(g.neckW - 6, yTop + g.rowH); x.stroke();
+    x.fillStyle = '#71717a'; x.font = '13px monospace'; x.textAlign = 'center';
+    x.fillText(String(fret), g.neckW + g.railW / 2, yMid + 4);
+  }
+  x.fillStyle = '#52525b'; x.font = '11px monospace';
+  x.fillText('↕', g.neckW + g.railW / 2, 14);
+  // capo bar
+  if (soFret.capo >= g.pos && soFret.capo < g.pos + g.win) {
+    const y = (soFret.capo - g.pos + 1) * g.rowH;
+    x.fillStyle = 'rgba(245,158,11,0.85)';
+    x.fillRect(4, y - 4, g.neckW - 8, 8);
+  }
+  // strings, continuous neck -> hole, with vibration
+  const now = performance.now();
+  for (let si = 0; si < g.n; si++) {
+    const sx = g.stringX(si);
+    const vibe = (soHoleVibe[si] || 0) * 4;
+    const thick = 1 + (g.n - si) * 0.45;
+    x.beginPath();
+    for (let py = 0; py <= g.h; py += 10) {
+      const amp = py < g.neckH ? vibe * 0.35 : vibe;
+      const off = Math.sin(py / 30 + now / 26) * amp;
+      py === 0 ? x.moveTo(sx + off, py) : x.lineTo(sx + off, py);
+    }
+    x.strokeStyle = pitches[si] === null ? '#3f3f46' : '#a1a1aa';
+    x.lineWidth = thick; x.stroke();
+    // brighter pass over the hole
+    x.beginPath();
+    for (let py = g.neckH; py <= g.h; py += 10) {
+      const off = Math.sin(py / 30 + now / 26) * vibe;
+      py === g.neckH ? x.moveTo(sx + off, py) : x.lineTo(sx + off, py);
+    }
+    x.strokeStyle = pitches[si] === null ? '#52525b' : '#e4e4e7';
+    x.lineWidth = thick + 0.6; x.stroke();
+  }
+  // circle targets; green = fingered (latched), bright ring = held now
+  const r = Math.min(27, g.rowH * 0.37, g.pad * 0.44);
+  for (let si = 0; si < g.n; si++) {
+    for (let row = 0; row < g.win; row++) {
+      const fret = g.pos + row;
+      const cx = g.stringX(si), cy = row * g.rowH + g.rowH / 2;
+      const latched = soFret.shape[si] === fret;
+      const held = heldCells.has(si + ':' + fret);
+      x.beginPath(); x.arc(cx, cy, r, 0, Math.PI * 2);
+      if (latched || held) {
+        x.fillStyle = held ? '#34d399' : '#10b981'; x.fill();
+        x.strokeStyle = held ? '#ecfdf5' : '#6ee7b7'; x.lineWidth = held ? 3 : 1.5; x.stroke();
+      } else {
+        x.strokeStyle = 'rgba(113,113,122,0.45)'; x.lineWidth = 1.5; x.stroke();
+      }
+    }
   }
   let anyVibe = false;
   for (const k in soHoleVibe) {
-    soHoleVibe[k] *= 0.92;
+    soHoleVibe[k] *= 0.93;
     if (soHoleVibe[k] > 0.02) anyVibe = true;
   }
   if (anyVibe && !cv._anim) {
     cv._anim = true;
-    requestAnimationFrame(() => { cv._anim = false; soHoleDraw(); });
+    requestAnimationFrame(() => { cv._anim = false; soFretDraw(); });
   }
 }
+function soHoleDraw() { soFretDraw(); }
+function soFretPluckString(si, vel) {
+  const p = soFretPitches()[si];
+  if (p === null) return false;
+  soPluck(p, vel, si);
+  soHoleVibe[si] = vel;
+  soFretRing[si] = performance.now();
+  soFretDraw();
+  return true;
+}
+function soFretCanvasInit() {
+  const cv = $('#soFretCanvas');
+  if (!cv || cv._init) return;
+  cv._init = true;
+  const pointers = new Map(); // id -> {kind:'neck'|'hole'|'slide', ...}
+  const local = e => {
+    const r = cv.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top, t: performance.now() };
+  };
+  const cellAt = (g, p) => {
+    const si = soClamp(Math.floor(p.x / g.pad), 0, g.n - 1);
+    const row = soClamp(Math.floor(p.y / g.rowH), 0, g.win - 1);
+    return { si, fret: g.pos + row };
+  };
+  cv.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    try { cv.setPointerCapture(e.pointerId); } catch (err) {}
+    const g = soFretGeometry(); if (!g) return;
+    const p = local(e);
+    if (p.x >= g.neckW) { // fret-number rail: slide to shift position
+      pointers.set(e.pointerId, { kind: 'slide', startY: p.y, startPos: soFretPosition(), rowH: g.rowH });
+      return;
+    }
+    if (p.y < g.neckH) {
+      const c = cellAt(g, p);
+      const hd = { si: c.si, fret: c.fret, t0: p.t, cell: c.si + ':' + c.fret, moved: false, startX: p.x, startY: p.y };
+      soFretHeld.set(e.pointerId, hd);
+      pointers.set(e.pointerId, { kind: 'neck' });
+      // hammer-on: finger lands on a ringing string -> pitch changes
+      if (soFretRing[c.si] && p.t - soFretRing[c.si] < 2200) soFretPluckString(c.si, 0.45);
+      soFretRender();
+      return;
+    }
+    // sound hole: tap picks, swipe strums
+    const si = soClamp(Math.round(p.x / g.pad - 0.5), 0, g.n - 1);
+    pointers.set(e.pointerId, { kind: 'hole', lastX: p.x, lastT: p.t, crossed: new Set([si]) });
+    soFretPluckString(si, 0.65);
+  });
+  cv.addEventListener('pointermove', e => {
+    const ptr = pointers.get(e.pointerId);
+    if (!ptr) return;
+    const g = soFretGeometry(); if (!g) return;
+    const p = local(e);
+    if (ptr.kind === 'slide') {
+      const steps = Math.round((p.y - ptr.startY) / (ptr.rowH * 0.6));
+      // slide down = lower on the neck = higher position number
+      const target = ptr.startPos + steps;
+      if (target !== soFretPosition()) soFretSetPosition(target, true);
+      return;
+    }
+    if (ptr.kind === 'neck') {
+      const hd = soFretHeld.get(e.pointerId);
+      if (!hd) return;
+      // two-finger slide: both neck fingers travelling together shift position
+      const neckPtrs = [...pointers.entries()].filter(([, v]) => v.kind === 'neck');
+      if (neckPtrs.length >= 2 && Math.abs(p.y - hd.startY) > 34) {
+        const others = neckPtrs.filter(([id]) => id !== e.pointerId)
+          .map(([id]) => soFretHeld.get(id)).filter(Boolean);
+        if (others.every(o => o.movedY && Math.sign(o.movedY) === Math.sign(p.y - hd.startY))) {
+          const steps = Math.round((p.y - hd.startY) / (g.rowH * 0.6));
+          if (steps !== 0) {
+            soFretSetPosition(soFretPosition() + steps, true);
+            for (const o of [hd, ...others]) { o.startY = p.y; o.moved = true; }
+          }
+          return;
+        }
+      }
+      hd.movedY = p.y - hd.startY;
+      if (p.y < g.neckH) {
+        const c = cellAt(g, p);
+        if (c.si !== hd.si || c.fret !== hd.fret) {
+          hd.si = c.si; hd.fret = c.fret; hd.moved = true;
+          if (soFretRing[c.si] && p.t - soFretRing[c.si] < 2200) soFretPluckString(c.si, 0.4);
+          soFretRender();
+        }
+      }
+      return;
+    }
+    if (ptr.kind === 'hole') {
+      const dt = Math.max(1, p.t - ptr.lastT);
+      const speed = Math.abs(p.x - ptr.lastX) / dt * 1000; // px/sec
+      const vel = soClamp(0.3 + speed / 1400, 0.3, 1);
+      const from = Math.floor(ptr.lastX / g.pad), to = Math.floor(p.x / g.pad);
+      const step = to > from ? 1 : -1;
+      for (let si = from + step; step > 0 ? si <= to : si >= to; si += step) {
+        if (si < 0 || si >= g.n || ptr.crossed.has(si)) continue;
+        ptr.crossed.add(si);
+        soFretPluckString(si, vel);
+      }
+      ptr.lastX = p.x; ptr.lastT = p.t;
+    }
+  });
+  const end = e => {
+    const ptr = pointers.get(e.pointerId);
+    pointers.delete(e.pointerId);
+    if (!ptr) return;
+    if (ptr.kind === 'neck') {
+      const hd = soFretHeld.get(e.pointerId);
+      soFretHeld.delete(e.pointerId);
+      // quick tap latches/unlatches; a hold just fingers while held
+      if (hd && !hd.moved && performance.now() - hd.t0 < 280) {
+        soFret.shape[hd.si] = soFret.shape[hd.si] === hd.fret ? 0 : hd.fret;
+        soFretPersist();
+        if (soFret.shape[hd.si] > 0) soFretPluckString(hd.si, 0.5);
+      }
+      soFretRender();
+    }
+    if (ptr.kind === 'slide') soFretRender(); // locks in (position is integer)
+  };
+  cv.addEventListener('pointerup', end);
+  cv.addEventListener('pointercancel', end);
+  if (window.ResizeObserver) new ResizeObserver(() => soFretDraw()).observe(cv);
+}
+function soHoleInit() { soFretCanvasInit(); }
 SO.fretPitches = soFretPitches;
 SO.chordName = () => soChordName(soFretPitches());
 SO.strumLog = () => soStrumLog.slice();
@@ -4759,6 +4931,13 @@ SO.fretShapes = () => JSON.parse(JSON.stringify(SO_CHORD_SHAPES));
 SO.applyShape = soApplyShape;
 SO.shiftFret = soShiftFret;
 SO.fretState = () => JSON.parse(JSON.stringify(soFret));
+SO.fretWindow = soFretWindow;
+SO.setFretWindow = n => { soFret.windowFrets = n; soFret.position = soFretPosition(); soFretPersist(); soFretRender(); };
+SO.fretPosition = soFretPosition;
+SO.setFretPosition = (p, transpose) => soFretSetPosition(p, !!transpose);
+SO.fretEffectiveShape = soFretEffectiveShape;
+SO.fretHeldCount = () => soFretHeld.size;
+SO.fretGeom = () => soFretGeometry();
 /* ================= 13. DJ decks — mixing / scratching / effects =================
    Two decks (A/B) in their own tab. Load audio files, Samples-panel
    samples/takes, or a captured 1-bar loop of the playing project.
