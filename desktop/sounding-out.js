@@ -18,6 +18,7 @@
         "auto-enhance" feature in any source project; these are the real
         equivalents that exist.
      4. Master scope (waveform / spectrogram) on the Mixer tab.
+     5. Voice library — categorized synth voices per track (MIDI sounds).
    The host's globals (bpm, pattern, pianoPattern, tracks, customBuffers,
    playSound, playSynthNote, toggleNote, renderPiano, renderMixer,
    saveProjectDB, loadProjectDB, onMidi, loadBuiltIn, workletSources,
@@ -246,6 +247,320 @@ playSound = function (tIdx, time, v, vel) {
   _soPlaySound(tIdx, time, v, vel);
 };
 
+/* ================= Voice library — branched-out MIDI sounds =================
+   Every synth track can play any voice in this library. The five Classic
+   voices are the original host sounds: when a track is set to its Classic
+   default, playback goes through the host's own playSynthNote untouched, so
+   saved projects sound exactly as before. All other voices render here —
+   Web Audio synthesis only, no samples, no downloads.
+   Voice params: oscs [type, ratio, detuneCents, gain] ('pulse25'/'pulse12'
+   are duty-cycle waves), gain peak, atk/dec/sus/rel amp envelope, fixed =
+   one-shot decay seconds (0 = hold for note length), fType/fMult/fHz/fQ
+   filter, fEnv/fDec filter sweep, vib [rate, cents, delay], trem [rate,
+   depth], fm [ratio, index, decay], noise level, drive amount,
+   pitch [startMultiplier, decay] pitch envelope. */
+const SO_VOICE_CATS = ['Classic', 'Keys', 'Bass', 'Leads', 'Pads', 'Plucks', 'Bells', 'Orchestra', 'Chiptune', 'Weird'];
+const SO_VOICES = [
+  // Classic — the original five (host-rendered when a track's default)
+  { id: 'classic_synth', name: 'Synth 1', cat: 'Classic' },
+  { id: 'classic_bass', name: 'S-Bass', cat: 'Classic' },
+  { id: 'classic_pad', name: 'S-Pad', cat: 'Classic' },
+  { id: 'classic_pluck', name: 'S-Pluck', cat: 'Classic' },
+  { id: 'classic_lead', name: 'S-Lead', cat: 'Classic' },
+  // Keys
+  { id: 'velvet_piano', name: 'Velvet Piano', cat: 'Keys', oscs: [['triangle',1,0,1],['sine',2,0,0.35],['sine',3,0,0.12]], gain: 0.34, atk: 0.004, dec: 0.5, sus: 0.35, rel: 0.35, fType: 'lowpass', fMult: 6, fQ: 0.4 },
+  { id: 'bright_piano', name: 'Bright Piano', cat: 'Keys', oscs: [['sawtooth',1,0,0.7],['square',1,4,0.3],['sine',2,0,0.4]], gain: 0.26, atk: 0.003, dec: 0.35, sus: 0.3, rel: 0.3, fType: 'lowpass', fMult: 4, fEnv: 3, fDec: 0.25, fQ: 0.7 },
+  { id: 'rhodes_glow', name: 'Rhodes Glow', cat: 'Keys', oscs: [['sine',1,0,1],['sine',2,0,0.25]], gain: 0.36, atk: 0.005, dec: 0.8, sus: 0.45, rel: 0.5, fm: [14, 1.6, 0.18], trem: [4.5, 0.18] },
+  { id: 'wurli_warm', name: 'Wurli Warm', cat: 'Keys', oscs: [['sine',1,0,1],['triangle',1,6,0.5]], gain: 0.34, atk: 0.006, dec: 0.45, sus: 0.5, rel: 0.35, fm: [7, 0.9, 0.3], drive: 1.6 },
+  { id: 'honky_keys', name: 'Honky Keys', cat: 'Keys', oscs: [['square',1,-9,0.5],['square',1,9,0.5],['sine',2,0,0.3]], gain: 0.22, atk: 0.004, dec: 0.3, sus: 0.4, rel: 0.25, fType: 'lowpass', fMult: 5, fQ: 0.5 },
+  { id: 'toy_piano', name: 'Toy Piano', cat: 'Keys', oscs: [['sine',1,0,1],['sine',4,0,0.4],['sine',6.2,0,0.15]], gain: 0.32, atk: 0.002, fixed: 0.9, noise: 0.05 },
+  { id: 'grand_hall', name: 'Grand Hall', cat: 'Keys', oscs: [['triangle',1,0,1],['sawtooth',1,3,0.25],['sine',2,0,0.45],['sine',0.5,0,0.3]], gain: 0.3, atk: 0.004, dec: 0.9, sus: 0.3, rel: 0.8, fType: 'lowpass', fMult: 5, fEnv: 2, fDec: 0.4, fQ: 0.4 },
+  // Bass
+  { id: 'sub_sine', name: 'Sub Sine', cat: 'Bass', oscs: [['sine',0.5,0,1],['sine',1,0,0.35]], gain: 0.42, atk: 0.008, dec: 0.15, sus: 0.85, rel: 0.18 },
+  { id: 'reese_growl', name: 'Reese Growl', cat: 'Bass', oscs: [['sawtooth',0.5,-14,0.6],['sawtooth',0.5,14,0.6],['sine',0.5,0,0.5]], gain: 0.3, atk: 0.01, dec: 0.2, sus: 0.8, rel: 0.2, fType: 'lowpass', fMult: 3, fQ: 2 },
+  { id: 'acid_bass', name: 'Acid Bass', cat: 'Bass', oscs: [['sawtooth',0.5,0,1]], gain: 0.34, atk: 0.004, dec: 0.18, sus: 0.45, rel: 0.12, fType: 'lowpass', fMult: 2, fEnv: 9, fDec: 0.16, fQ: 11 },
+  { id: 'funk_bass', name: 'Funk Bass', cat: 'Bass', oscs: [['square',0.5,0,0.8],['sine',0.5,0,0.6]], gain: 0.36, atk: 0.004, dec: 0.14, sus: 0.5, rel: 0.1, fType: 'lowpass', fMult: 3, fEnv: 5, fDec: 0.1, fQ: 4 },
+  { id: 'dub_bass', name: 'Dub Bass', cat: 'Bass', oscs: [['sine',0.5,0,1],['triangle',0.5,0,0.4]], gain: 0.44, atk: 0.02, dec: 0.3, sus: 0.9, rel: 0.45, fType: 'lowpass', fHz: 320, fQ: 0.6 },
+  { id: 'pick_bass', name: 'Pick Bass', cat: 'Bass', oscs: [['triangle',0.5,0,0.9],['sawtooth',0.5,0,0.45]], gain: 0.36, atk: 0.003, dec: 0.22, sus: 0.35, rel: 0.14, fType: 'lowpass', fMult: 6, fEnv: 2.5, fDec: 0.08, fQ: 0.8, noise: 0.04 },
+  { id: 'bass_808', name: '808 Bass', cat: 'Bass', oscs: [['sine',0.5,0,1]], gain: 0.48, atk: 0.003, fixed: 1.4, pitch: [2.2, 0.09], drive: 1.3 },
+  { id: 'growl_bass', name: 'Growl Bass', cat: 'Bass', oscs: [['sawtooth',0.5,0,1]], gain: 0.22, atk: 0.006, dec: 0.25, sus: 0.7, rel: 0.18, fm: [0.5, 2.4, 0.5], fType: 'lowpass', fMult: 4, fQ: 3, drive: 2.2 },
+  // Leads
+  { id: 'laser_lead', name: 'Laser Lead', cat: 'Leads', oscs: [['sawtooth',1,0,1]], gain: 0.24, atk: 0.004, dec: 0.12, sus: 0.65, rel: 0.16, pitch: [1.6, 0.07], fType: 'lowpass', fMult: 7, fQ: 1.5 },
+  { id: 'square_lead', name: 'Square Lead', cat: 'Leads', oscs: [['square',1,0,1]], gain: 0.2, atk: 0.006, dec: 0.1, sus: 0.75, rel: 0.14, fType: 'lowpass', fMult: 6, fQ: 0.7, vib: [5.5, 18, 0.12] },
+  { id: 'silk_lead', name: 'Silk Lead', cat: 'Leads', oscs: [['sine',1,0,1],['sine',2,0,0.3]], gain: 0.32, atk: 0.03, dec: 0.2, sus: 0.8, rel: 0.3, vib: [5, 26, 0.15] },
+  { id: 'power_lead', name: 'Power Lead', cat: 'Leads', oscs: [['sawtooth',1,-11,0.55],['sawtooth',1,11,0.55],['square',0.5,0,0.35]], gain: 0.26, atk: 0.008, dec: 0.15, sus: 0.8, rel: 0.22, fType: 'lowpass', fMult: 8, fQ: 0.8, vib: [5.2, 14, 0.2] },
+  { id: 'hollow_lead', name: 'Hollow Lead', cat: 'Leads', oscs: [['square',1,0,0.8],['sine',1,0,0.5]], gain: 0.32, atk: 0.01, dec: 0.18, sus: 0.7, rel: 0.25, fType: 'bandpass', fMult: 2.2, fQ: 1.1 },
+  { id: 'vocal_lead', name: 'Vocal Lead', cat: 'Leads', oscs: [['sawtooth',1,0,1]], gain: 0.4, atk: 0.05, dec: 0.3, sus: 0.75, rel: 0.3, fType: 'bandpass', fHz: 750, fEnv: 1.9, fDec: 0.45, fQ: 2.4, vib: [5.4, 30, 0.18] },
+  { id: 'screamer', name: 'Screamer', cat: 'Leads', oscs: [['sawtooth',1,0,0.8],['square',1,7,0.5]], gain: 0.17, atk: 0.006, dec: 0.14, sus: 0.8, rel: 0.2, drive: 3.2, fType: 'lowpass', fMult: 9, fQ: 1, vib: [6, 22, 0.1] },
+  { id: 'flute_lead', name: 'Flute Lead', cat: 'Leads', oscs: [['sine',1,0,1],['sine',2,0,0.12]], gain: 0.34, atk: 0.06, dec: 0.2, sus: 0.85, rel: 0.28, noise: 0.035, vib: [4.8, 20, 0.2] },
+  // Pads
+  { id: 'warm_pad', name: 'Warm Pad', cat: 'Pads', oscs: [['sawtooth',1,-8,0.45],['sawtooth',1,8,0.45],['sine',0.5,0,0.4]], gain: 0.26, atk: 0.45, dec: 0.6, sus: 0.8, rel: 0.9, fType: 'lowpass', fMult: 3.2, fQ: 0.5 },
+  { id: 'glass_pad', name: 'Glass Pad', cat: 'Pads', oscs: [['sine',1,0,0.8],['sine',2,5,0.4],['sine',3,0,0.18]], gain: 0.28, atk: 0.35, dec: 0.8, sus: 0.65, rel: 1.1, fm: [3.01, 0.7, 1.2] },
+  { id: 'choir_pad', name: 'Choir Pad', cat: 'Pads', oscs: [['sawtooth',1,-6,0.5],['sawtooth',1,6,0.5]], gain: 0.24, atk: 0.55, dec: 0.7, sus: 0.8, rel: 1.0, fType: 'bandpass', fHz: 900, fQ: 0.9, vib: [4.6, 12, 0.4] },
+  { id: 'dark_pad', name: 'Dark Pad', cat: 'Pads', oscs: [['sawtooth',0.5,0,0.6],['triangle',1,-5,0.5],['triangle',1,5,0.5]], gain: 0.28, atk: 0.6, dec: 0.8, sus: 0.85, rel: 1.2, fType: 'lowpass', fHz: 650, fQ: 0.7 },
+  { id: 'shimmer_pad', name: 'Shimmer Pad', cat: 'Pads', oscs: [['sine',1,0,0.6],['sine',2,9,0.45],['sine',4,-7,0.2]], gain: 0.26, atk: 0.5, dec: 0.9, sus: 0.7, rel: 1.4, trem: [0.4, 0.3] },
+  { id: 'nebula_pad', name: 'Nebula Pad', cat: 'Pads', oscs: [['sawtooth',1,-16,0.4],['sawtooth',1,16,0.4],['square',0.5,0,0.3]], gain: 0.24, atk: 0.8, dec: 1.0, sus: 0.75, rel: 1.5, fType: 'lowpass', fMult: 2.6, fQ: 1.4, trem: [0.25, 0.35] },
+  { id: 'string_pad', name: 'String Pad', cat: 'Pads', oscs: [['sawtooth',1,-7,0.5],['sawtooth',1,7,0.5],['sawtooth',2,0,0.18]], gain: 0.24, atk: 0.35, dec: 0.5, sus: 0.85, rel: 0.8, fType: 'lowpass', fMult: 4.5, fQ: 0.4, vib: [5, 10, 0.5] },
+  // Plucks
+  { id: 'nylon_pluck', name: 'Nylon Pluck', cat: 'Plucks', oscs: [['triangle',1,0,1],['sine',2,0,0.3]], gain: 0.36, atk: 0.003, fixed: 0.55, fType: 'lowpass', fMult: 5, fQ: 0.5 },
+  { id: 'harp_pluck', name: 'Harp Pluck', cat: 'Plucks', oscs: [['sine',1,0,0.9],['triangle',1,0,0.5],['sine',3,0,0.15]], gain: 0.32, atk: 0.002, fixed: 1.5, fType: 'lowpass', fMult: 7, fQ: 0.4 },
+  { id: 'kalimba', name: 'Kalimba', cat: 'Plucks', oscs: [['sine',1,0,1],['sine',3.9,0,0.28],['sine',5.4,0,0.1]], gain: 0.36, atk: 0.002, fixed: 0.8, noise: 0.03 },
+  { id: 'bright_pluck', name: 'Bright Pluck', cat: 'Plucks', oscs: [['sawtooth',1,0,0.8],['square',1,0,0.35]], gain: 0.26, atk: 0.002, fixed: 0.4, fType: 'lowpass', fMult: 3, fEnv: 6, fDec: 0.12, fQ: 2 },
+  { id: 'muted_pluck', name: 'Muted Pluck', cat: 'Plucks', oscs: [['square',1,0,0.8],['sine',0.5,0,0.5]], gain: 0.28, atk: 0.002, fixed: 0.18, fType: 'lowpass', fMult: 4, fQ: 1 },
+  { id: 'crystal_pluck', name: 'Crystal Pluck', cat: 'Plucks', oscs: [['sine',1,0,0.9],['sine',2,0,0.35]], gain: 0.3, atk: 0.002, fixed: 1.1, fm: [2.99, 1.1, 0.35] },
+  { id: 'sitar_buzz', name: 'Sitar Buzz', cat: 'Plucks', oscs: [['sawtooth',1,0,0.7],['sawtooth',1,5,0.5],['sine',0.5,0,0.4]], gain: 0.26, atk: 0.003, fixed: 1.3, fType: 'bandpass', fMult: 3, fQ: 1.6, drive: 1.8 },
+  // Bells
+  { id: 'fm_bell', name: 'FM Bell', cat: 'Bells', oscs: [['sine',1,0,1]], gain: 0.34, atk: 0.002, fixed: 2.2, fm: [3.52, 3.2, 0.7] },
+  { id: 'music_box', name: 'Music Box', cat: 'Bells', oscs: [['sine',2,0,0.9],['sine',6.1,0,0.25]], gain: 0.3, atk: 0.002, fixed: 1.6, noise: 0.02 },
+  { id: 'tubular', name: 'Tubular', cat: 'Bells', oscs: [['sine',1,0,1],['sine',2.76,0,0.4],['sine',5.4,0,0.18],['sine',8.9,0,0.07]], gain: 0.34, atk: 0.002, fixed: 2.8 },
+  { id: 'glocken', name: 'Glocken', cat: 'Bells', oscs: [['sine',2,0,1],['sine',5.9,0,0.3],['sine',8.2,0,0.12]], gain: 0.28, atk: 0.001, fixed: 1.2 },
+  { id: 'sine_bell', name: 'Sine Bell', cat: 'Bells', oscs: [['sine',1,0,1],['sine',2,3,0.3]], gain: 0.36, atk: 0.003, fixed: 1.9, trem: [3.2, 0.22] },
+  { id: 'church_bell', name: 'Church Bell', cat: 'Bells', oscs: [['sine',0.5,0,0.9],['sine',1,0,0.7],['sine',1.19,0,0.4],['sine',1.5,0,0.3],['sine',2.74,0,0.2]], gain: 0.38, atk: 0.002, fixed: 3.2 },
+  // Orchestra
+  { id: 'strings', name: 'Strings', cat: 'Orchestra', oscs: [['sawtooth',1,-6,0.55],['sawtooth',1,6,0.55]], gain: 0.24, atk: 0.14, dec: 0.3, sus: 0.85, rel: 0.45, fType: 'lowpass', fMult: 5, fQ: 0.4, vib: [5.1, 16, 0.25] },
+  { id: 'pizzicato', name: 'Pizzicato', cat: 'Orchestra', oscs: [['triangle',1,0,1],['sine',2,0,0.25]], gain: 0.38, atk: 0.003, fixed: 0.32, fType: 'lowpass', fMult: 6, fQ: 0.6 },
+  { id: 'brass', name: 'Brass', cat: 'Orchestra', oscs: [['sawtooth',1,0,0.85],['square',1,4,0.3]], gain: 0.26, atk: 0.07, dec: 0.2, sus: 0.8, rel: 0.25, fType: 'lowpass', fMult: 2.2, fEnv: 3.2, fDec: 0.18, fQ: 0.9 },
+  { id: 'soft_horn', name: 'Soft Horn', cat: 'Orchestra', oscs: [['sawtooth',1,0,0.7],['sine',1,0,0.5]], gain: 0.28, atk: 0.11, dec: 0.3, sus: 0.8, rel: 0.4, fType: 'lowpass', fMult: 2.6, fQ: 0.5, vib: [4.7, 12, 0.3] },
+  { id: 'organ', name: 'Organ', cat: 'Orchestra', oscs: [['sine',1,0,0.8],['sine',2,0,0.55],['sine',3,0,0.3],['sine',4,0,0.18],['sine',0.5,0,0.5]], gain: 0.3, atk: 0.012, dec: 0.08, sus: 0.92, rel: 0.12 },
+  { id: 'reed_organ', name: 'Reed Organ', cat: 'Orchestra', oscs: [['square',1,0,0.55],['square',2,3,0.25],['sine',0.5,0,0.5]], gain: 0.24, atk: 0.05, dec: 0.15, sus: 0.88, rel: 0.2, fType: 'lowpass', fMult: 5, fQ: 0.6, trem: [5.8, 0.12] },
+  { id: 'choir_ah', name: 'Choir Ah', cat: 'Orchestra', oscs: [['sawtooth',1,-5,0.5],['sawtooth',1,5,0.5],['sine',0.5,0,0.35]], gain: 0.42, atk: 0.22, dec: 0.4, sus: 0.82, rel: 0.6, fType: 'bandpass', fHz: 730, fQ: 1.3, vib: [4.9, 14, 0.35] },
+  // Chiptune
+  { id: 'pulse_25', name: 'Pulse 25', cat: 'Chiptune', oscs: [['pulse25',1,0,1]], gain: 0.22, atk: 0.003, dec: 0.08, sus: 0.8, rel: 0.08 },
+  { id: 'pulse_12', name: 'Pulse 12', cat: 'Chiptune', oscs: [['pulse12',1,0,1]], gain: 0.22, atk: 0.003, dec: 0.08, sus: 0.8, rel: 0.08 },
+  { id: 'chip_bass', name: 'Chip Bass', cat: 'Chiptune', oscs: [['triangle',0.5,0,1],['pulse25',0.5,0,0.4]], gain: 0.36, atk: 0.003, dec: 0.1, sus: 0.75, rel: 0.09 },
+  { id: 'arp_square', name: 'Arp Square', cat: 'Chiptune', oscs: [['square',1,0,0.9],['square',2,0,0.3]], gain: 0.2, atk: 0.002, fixed: 0.22 },
+  { id: 'chip_lead', name: 'Chip Lead', cat: 'Chiptune', oscs: [['pulse25',1,0,0.9],['sine',1,0,0.35]], gain: 0.24, atk: 0.004, dec: 0.1, sus: 0.78, rel: 0.1, vib: [6.5, 24, 0.08] },
+  { id: 'bit_lead', name: 'Bit Lead', cat: 'Chiptune', oscs: [['square',1,0,1]], gain: 0.13, atk: 0.003, dec: 0.09, sus: 0.8, rel: 0.09, drive: 4.5, fType: 'lowpass', fMult: 10, fQ: 0.5 },
+  // Weird
+  { id: 'theremin', name: 'Theremin', cat: 'Weird', oscs: [['sine',1,0,1]], gain: 0.34, atk: 0.09, dec: 0.25, sus: 0.9, rel: 0.35, vib: [5.6, 38, 0.1] },
+  { id: 'wobble', name: 'Wobble', cat: 'Weird', oscs: [['sawtooth',0.5,0,0.9],['square',0.5,0,0.4]], gain: 0.3, atk: 0.008, dec: 0.2, sus: 0.85, rel: 0.2, fType: 'lowpass', fMult: 2, fQ: 8, fLfo: [3.5, 5] },
+  { id: 'fm_growl', name: 'FM Growl', cat: 'Weird', oscs: [['sine',1,0,1]], gain: 0.32, atk: 0.006, dec: 0.3, sus: 0.7, rel: 0.25, fm: [1.41, 4.5, 0.9], drive: 1.7 },
+  { id: 'metal_hit', name: 'Metal Hit', cat: 'Weird', oscs: [['square',1,0,0.5],['square',1.47,0,0.4],['square',2.09,0,0.3],['sine',0.5,0,0.6]], gain: 0.42, atk: 0.001, fixed: 0.7, fType: 'highpass', fHz: 900, fQ: 0.7, noise: 0.12 },
+  { id: 'reverse_pad', name: 'Reverse Pad', cat: 'Weird', oscs: [['sawtooth',1,-9,0.45],['sawtooth',1,9,0.45],['sine',2,0,0.3]], gain: 0.26, atk: 1.1, dec: 0.4, sus: 0.7, rel: 0.25, fType: 'lowpass', fMult: 2.4, fEnv: 3.5, fDec: 1.1, fQ: 1 },
+  { id: 'space_whistle', name: 'Space Whistle', cat: 'Weird', oscs: [['sine',2,0,1]], gain: 0.26, atk: 0.04, dec: 0.2, sus: 0.8, rel: 0.3, pitch: [0.82, 0.22], vib: [6.2, 30, 0.15] },
+];
+const SO_VOICE_BY_ID = Object.fromEntries(SO_VOICES.map(v => [v.id, v]));
+const SO_TRACK_DEFAULT_VOICE = { synth: 'classic_synth', synth_bass: 'classic_bass', synth_pad: 'classic_pad', synth_pluck: 'classic_pluck', synth_lead: 'classic_lead' };
+let soTrackVoices = Object.assign({}, SO_TRACK_DEFAULT_VOICE);
+try {
+  const savedVoices = JSON.parse(localStorage.getItem('so-voices') || 'null');
+  if (savedVoices) for (const id of SO_SYNTH_IDS) if (SO_VOICE_BY_ID[savedVoices[id]]) soTrackVoices[id] = savedVoices[id];
+} catch (e) {}
+function soPersistVoices() { try { localStorage.setItem('so-voices', JSON.stringify(soTrackVoices)); } catch (e) {} }
+function soSetTrackVoice(trackId, voiceId) {
+  if (!SO_VOICE_BY_ID[voiceId] || !SO_SYNTH_IDS.includes(trackId)) return;
+  soTrackVoices[trackId] = voiceId;
+  soPersistVoices();
+  const sel = $('#soVoice');
+  if (sel && typeof currentPianoTrack !== 'undefined' && currentPianoTrack === trackId) sel.value = voiceId;
+}
+SO.voices = SO_VOICES;
+SO.voiceFor = trackId => soTrackVoices[trackId];
+SO.setVoice = soSetTrackVoice;
+
+/* Polyphony guard: cap live voices per track, steal the oldest. */
+const SO_MAX_VOICES_PER_TRACK = 20;
+const soActiveVoices = {};
+function soRegisterVoice(trackId, handle) {
+  const list = soActiveVoices[trackId] || (soActiveVoices[trackId] = []);
+  list.push(handle);
+  while (list.length > SO_MAX_VOICES_PER_TRACK) { const old = list.shift(); try { old.kill(); } catch (e) {} }
+  handle.onDone = () => { const i = list.indexOf(handle); if (i > -1) list.splice(i, 1); };
+}
+
+const soPulseWaves = new WeakMap();
+function soPulseWave(ctx, duty) {
+  let per = soPulseWaves.get(ctx);
+  if (!per) { per = {}; soPulseWaves.set(ctx, per); }
+  if (per[duty]) return per[duty];
+  const N = 48, real = new Float32Array(N), imag = new Float32Array(N);
+  for (let n = 1; n < N; n++) {
+    const a = 2 * Math.PI * n * duty;
+    real[n] = (2 / (n * Math.PI)) * Math.sin(a);
+    imag[n] = (2 / (n * Math.PI)) * (1 - Math.cos(a));
+  }
+  per[duty] = ctx.createPeriodicWave(real, imag, { disableNormalization: false });
+  return per[duty];
+}
+const soNoiseBufs = new WeakMap();
+function soVoiceNoise(ctx) {
+  let buf = soNoiseBufs.get(ctx);
+  if (!buf) {
+    buf = ctx.createBuffer(1, ctx.sampleRate, ctx.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    soNoiseBufs.set(ctx, buf);
+  }
+  return buf;
+}
+function soDriveCurve(amount) {
+  const n = 256, curve = new Float32Array(n);
+  for (let i = 0; i < n; i++) { const x = i / (n - 1) * 2 - 1; curve[i] = Math.tanh(amount * x) / Math.tanh(amount); }
+  return curve;
+}
+
+/* Render one voice note into dest. Works on a live AudioContext and on an
+   OfflineAudioContext (verification renders through this exact path). */
+function soRenderVoice(ctx, dest, voice, freq, time, vel, dur) {
+  const peak = Math.max(0.001, vel * (voice.gain ?? 0.3));
+  const atk = voice.atk ?? 0.01, rel = voice.rel ?? 0.2;
+  const fixed = voice.fixed || 0;
+  const end = fixed ? time + fixed : time + Math.max(dur, atk + 0.05) + rel;
+  const env = ctx.createGain();
+  env.gain.setValueAtTime(0, time);
+  env.gain.linearRampToValueAtTime(peak, time + atk);
+  if (fixed) {
+    env.gain.exponentialRampToValueAtTime(0.001, time + fixed);
+  } else {
+    const sus = peak * (voice.sus ?? 0.8);
+    env.gain.exponentialRampToValueAtTime(Math.max(0.001, sus), time + atk + (voice.dec ?? 0.2));
+    env.gain.setValueAtTime(Math.max(0.001, sus), Math.max(time + atk + (voice.dec ?? 0.2), time + dur));
+    env.gain.exponentialRampToValueAtTime(0.001, time + dur + rel);
+  }
+  let head = env;
+  if (voice.drive) {
+    const shaper = ctx.createWaveShaper();
+    shaper.curve = soDriveCurve(voice.drive);
+    shaper.oversample = '2x';
+    env.connect(shaper); head = shaper;
+  }
+  let filter = null;
+  if (voice.fType) {
+    filter = ctx.createBiquadFilter();
+    filter.type = voice.fType;
+    const base = Math.min(14000, Math.max(40, voice.fHz || freq * (voice.fMult || 4)));
+    filter.Q.value = voice.fQ ?? 0.7;
+    if (voice.fEnv) {
+      filter.frequency.setValueAtTime(Math.min(16000, base * voice.fEnv), time);
+      filter.frequency.exponentialRampToValueAtTime(base, time + (voice.fDec ?? 0.2));
+    } else filter.frequency.setValueAtTime(base, time);
+    if (voice.fLfo) {
+      const lfo = ctx.createOscillator(); lfo.frequency.value = voice.fLfo[0];
+      const depth = ctx.createGain(); depth.gain.value = base * voice.fLfo[1] * 0.18;
+      lfo.connect(depth); depth.connect(filter.frequency);
+      lfo.start(time); lfo.stop(end + 0.1);
+    }
+    head.connect(filter); head = filter;
+  }
+  head.connect(dest);
+
+  const oscs = [], nodes = [env];
+  if (head !== env) nodes.push(head);
+  const oscGainSum = (voice.oscs || [['sine', 1, 0, 1]]).reduce((s, o) => s + o[3], 0) || 1;
+  let vibGain = null;
+  if (voice.vib) {
+    const lfo = ctx.createOscillator(); lfo.frequency.value = voice.vib[0];
+    vibGain = ctx.createGain();
+    vibGain.gain.setValueAtTime(0, time);
+    vibGain.gain.linearRampToValueAtTime(voice.vib[1], time + (voice.vib[2] || 0) + 0.25);
+    lfo.connect(vibGain); lfo.start(time); lfo.stop(end + 0.1);
+    nodes.push(lfo, vibGain);
+  }
+  if (voice.trem) {
+    const lfo = ctx.createOscillator(); lfo.frequency.value = voice.trem[0];
+    const depth = ctx.createGain(); depth.gain.value = peak * voice.trem[1] * 0.5;
+    lfo.connect(depth); depth.connect(env.gain);
+    lfo.start(time); lfo.stop(end + 0.1);
+    nodes.push(lfo, depth);
+  }
+  for (const [type, ratio, detune, g] of (voice.oscs || [['sine', 1, 0, 1]])) {
+    const osc = ctx.createOscillator();
+    if (type === 'pulse25') osc.setPeriodicWave(soPulseWave(ctx, 0.25));
+    else if (type === 'pulse12') osc.setPeriodicWave(soPulseWave(ctx, 0.125));
+    else osc.type = type;
+    const f = freq * ratio;
+    if (voice.pitch) {
+      osc.frequency.setValueAtTime(f * voice.pitch[0], time);
+      osc.frequency.exponentialRampToValueAtTime(f, time + voice.pitch[1]);
+    } else osc.frequency.setValueAtTime(f, time);
+    osc.detune.value = detune || 0;
+    if (vibGain) vibGain.connect(osc.detune);
+    const og = ctx.createGain(); og.gain.value = g / oscGainSum;
+    osc.connect(og); og.connect(env);
+    osc.start(time); osc.stop(end + 0.1);
+    oscs.push(osc); nodes.push(og);
+    if (voice.fm) {
+      const mod = ctx.createOscillator(); mod.frequency.value = f * voice.fm[0];
+      const modGain = ctx.createGain();
+      modGain.gain.setValueAtTime(voice.fm[1] * f, time);
+      modGain.gain.exponentialRampToValueAtTime(0.001, time + voice.fm[2]);
+      mod.connect(modGain); modGain.connect(osc.frequency);
+      mod.start(time); mod.stop(end + 0.1);
+      nodes.push(mod, modGain);
+    }
+  }
+  if (voice.noise) {
+    const src = ctx.createBufferSource(); src.buffer = soVoiceNoise(ctx); src.loop = true;
+    const bp = ctx.createBiquadFilter(); bp.type = 'bandpass';
+    bp.frequency.value = Math.min(12000, freq * 2); bp.Q.value = 0.8;
+    const ng = ctx.createGain(); ng.gain.value = voice.noise;
+    src.connect(bp); bp.connect(ng); ng.connect(env);
+    src.start(time); src.stop(end + 0.1);
+    oscs.push(src); nodes.push(bp, ng);
+  }
+  const handle = {
+    kill() {
+      try {
+        const t = ctx.currentTime;
+        env.gain.cancelScheduledValues(t);
+        env.gain.setTargetAtTime(0.001, t, 0.02);
+        oscs.forEach(o => { try { o.stop(t + 0.12); } catch (e) {} });
+      } catch (e) {}
+    },
+    onDone: null,
+  };
+  let doneCount = 0;
+  oscs.forEach(o => {
+    o.onended = () => {
+      if (++doneCount >= oscs.length) {
+        nodes.forEach(n => { try { n.disconnect(); } catch (e) {} });
+        if (handle.onDone) handle.onDone();
+      }
+    };
+  });
+  return handle;
+}
+
+/* Voice picker in the piano toolbar, beside the track select. */
+function soBuildVoicePicker() {
+  const trackSel = $('#pianoTrackSelect');
+  if (!trackSel || $('#soVoice')) return;
+  const sel = document.createElement('select');
+  sel.id = 'soVoice';
+  sel.className = 'h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs font-mono text-amber-300 max-w-[150px]';
+  sel.title = 'Voice';
+  sel.innerHTML = SO_VOICE_CATS.map(cat =>
+    '<optgroup label="' + cat + '">' +
+    SO_VOICES.filter(v => v.cat === cat).map(v => '<option value="' + v.id + '">' + v.name + '</option>').join('') +
+    '</optgroup>').join('');
+  sel.value = soTrackVoices[currentPianoTrack] || SO_TRACK_DEFAULT_VOICE[currentPianoTrack];
+  const prev = document.createElement('button');
+  prev.className = 'h-7 w-6 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs text-zinc-300';
+  prev.textContent = '‹'; prev.title = 'Previous voice';
+  const next = document.createElement('button');
+  next.className = prev.className;
+  next.textContent = '›'; next.title = 'Next voice';
+  trackSel.after(next); trackSel.after(sel); trackSel.after(prev);
+  const audition = () => { if (audioCtx) playSynthNote(currentPianoTrack, 12, audioCtx.currentTime, 0.85, 4); };
+  const step = dir => {
+    const ids = SO_VOICES.map(v => v.id);
+    const i = ids.indexOf(sel.value);
+    sel.value = ids[(i + dir + ids.length) % ids.length];
+    sel.onchange();
+  };
+  prev.onclick = () => step(-1);
+  next.onclick = () => step(1);
+  sel.onchange = () => { soSetTrackVoice(currentPianoTrack, sel.value); audition(); };
+  const hostOnChange = trackSel.onchange;
+  trackSel.onchange = e => {
+    if (hostOnChange) hostOnChange(e);
+    sel.value = soTrackVoices[currentPianoTrack] || SO_TRACK_DEFAULT_VOICE[currentPianoTrack];
+  };
+  // Keep the toolbar from clipping the picker on narrow screens.
+  const bar = trackSel.closest('.flex.items-center.justify-between');
+  if (bar) { bar.style.flexWrap = 'wrap'; bar.style.height = 'auto'; bar.style.minHeight = '2.75rem'; bar.style.rowGap = '0.25rem'; bar.style.paddingTop = '0.25rem'; bar.style.paddingBottom = '0.25rem'; }
+}
+
 /* Instrument playback — an assigned sample replaces the synth, pitched by note. */
 const _soPlaySynthNote = playSynthNote;
 playSynthNote = function (trackId, noteIdx, time, vel, lenSteps = 1) {
@@ -269,6 +584,13 @@ playSynthNote = function (trackId, noteIdx, time, vel, lenSteps = 1) {
     src.start(time, off, Math.min(len, dur * rate));
     return;
   }
+  const voiceId = soTrackVoices[trackId];
+  if (voiceId && voiceId !== SO_TRACK_DEFAULT_VOICE[trackId] && SO_VOICE_BY_ID[voiceId] && tracks[trackId] && audioCtx) {
+    const freq = 440 * Math.pow(2, (60 + noteIdx - 69) / 12);
+    const dur = Math.max(0.1, (60 / bpm / 4) * lenSteps);
+    soRegisterVoice(trackId, soRenderVoice(audioCtx, tracks[trackId].input, SO_VOICE_BY_ID[voiceId], freq, time, vel, dur));
+    return;
+  }
   _soPlaySynthNote(trackId, noteIdx, time, vel, lenSteps);
 };
 
@@ -284,7 +606,7 @@ async function soSaveExtension() {
   }
   const meta = soSamples.map(s => ({ id: s.id, name: s.name, dur: s.dur, kind: s.kind, target: s.target, offset: s.offset, length: s.length, gain: s.gain, rootNote: s.rootNote }));
   const tx = db.transaction('projects', 'readwrite');
-  tx.objectStore('projects').put({ meta, instBuffers: ser }, 'autosave-so');
+  tx.objectStore('projects').put({ meta, instBuffers: ser, voices: Object.assign({}, soTrackVoices) }, 'autosave-so');
 }
 async function soLoadExtension() {
   const db = await dbPromise;
@@ -314,6 +636,9 @@ async function soLoadExtension() {
     if (m.kind === 'inst' && m.target && soInstBuffers[m.target]) s.buffer = soInstBuffers[m.target];
     if (s.buffer) soSamples.push(s);
   });
+  if (data.voices) for (const id of SO_SYNTH_IDS) if (SO_VOICE_BY_ID[data.voices[id]]) soTrackVoices[id] = data.voices[id];
+  soPersistVoices();
+  const vsel = $('#soVoice'); if (vsel) vsel.value = soTrackVoices[currentPianoTrack];
   renderSampleList();
 }
 
@@ -1026,6 +1351,7 @@ function soJamMusicState() {
     // Song sections: shared so the calm/build/chorus form plays on both sides.
     sections: { enabled: sections.enabled, active: sections.active, bars: sections.bars.slice() },
     littleHands: soLittleHands,
+    voices: Object.assign({}, soTrackVoices),
     updatedAt: Date.now(),
   };
 }
@@ -1068,12 +1394,13 @@ function soJamApplyMusic(m) {
       if (typeof renderSections === 'function') renderSections();
     }
     if (typeof m.littleHands === 'boolean' && m.littleHands !== soLittleHands) soSetLittleHands(m.littleHands);
+    if (m.voices && typeof m.voices === 'object') { for (const id of SO_SYNTH_IDS) if (SO_VOICE_BY_ID[m.voices[id]]) soTrackVoices[id] = m.voices[id]; soPersistVoices(); const vsel = $('#soVoice'); if (vsel) vsel.value = soTrackVoices[currentPianoTrack]; }
     renderSequencer(); drawPianoNotes(); renderPiano(); renderChordBar();
   } finally { SOJ.applyingRemote = false; }
   SOJ.musicHash = soJamMusicHash();
 }
 function soJamMusicHash() {
-  try { return JSON.stringify({ bpm, timeSig, key: soKeyRoot, scale: $('#scale') ? $('#scale').value : 'Chromatic', pattern, pianoPattern, offbeat, sections: { enabled: sections.enabled, active: sections.active, bars: sections.bars }, littleHands: soLittleHands }); } catch (e) { return ''; }
+  try { return JSON.stringify({ bpm, timeSig, key: soKeyRoot, scale: $('#scale') ? $('#scale').value : 'Chromatic', pattern, pianoPattern, offbeat, sections: { enabled: sections.enabled, active: sections.active, bars: sections.bars }, littleHands: soLittleHands, voices: soTrackVoices }); } catch (e) { return ''; }
 }
 function soJamPublishMusic() {
   const s = soJamCur(); if (!s || SOJ.mode !== 'live' || SOJ.applyingRemote) return;
@@ -1386,6 +1713,7 @@ SO.setLittleHands = soSetLittleHands;
 /* ================= Init ================= */
 soBuildSamplePanel();
 soBuildPianoControls();
+soBuildVoicePicker();
 soBuildLittleHands();
 soBuildTapTempo();
 soBuildScope();
