@@ -12260,6 +12260,202 @@ SO.trackModes = {
 };
 
 
+/* ================= 24. Drag-select drum region + quick patterns =================
+   Gesture: press a pad and drag sideways past a threshold — that
+   selects a step region on that row (a plain tap still toggles).
+   Release shows quick actions: copy to next, repeat/fill, save as
+   quick pattern, clear. Undoable. Quick patterns persist and are
+   the user library the Pattern Bank builds on. */
+let soDragSel = null;      // {row, start, end}
+let soDragUndo = null;
+let soQuickPatterns = [];
+try { soQuickPatterns = JSON.parse(localStorage.getItem('so-quick-patterns') || '[]'); } catch (e) {}
+function soQuickPersist() {
+  try { localStorage.setItem('so-quick-patterns', JSON.stringify(soQuickPatterns)); } catch (e) {}
+}
+function soDragSnapshot() {
+  soDragUndo = JSON.parse(JSON.stringify(pattern));
+}
+function soDragUndoApply() {
+  if (!soDragUndo) return false;
+  pattern = soDragUndo;
+  soDragUndo = null;
+  renderSequencer();
+  return true;
+}
+function soDragRegion() {
+  if (!soDragSel) return null;
+  const a = Math.min(soDragSel.start, soDragSel.end);
+  const b = Math.max(soDragSel.start, soDragSel.end);
+  return { row: soDragSel.row, start: a, end: b, len: b - a + 1 };
+}
+function soDragPaint() {
+  const r = soDragRegion();
+  document.querySelectorAll('.pad.so-drag-sel').forEach(p => p.classList.remove('so-drag-sel'));
+  if (!r) return;
+  document.querySelectorAll('.pad[data-t="' + r.row + '"]').forEach(p => {
+    const s = Number(p.dataset.s);
+    if (s >= r.start && s <= r.end) p.classList.add('so-drag-sel');
+  });
+}
+function soDragCopyToNext() {
+  const r = soDragRegion();
+  if (!r) return 0;
+  soDragSnapshot();
+  const total = patternLengthBars * 16;
+  let placed = 0;
+  for (let i = 0; i < r.len; i++) {
+    const dest = r.start + r.len + i;
+    if (dest >= total) break;
+    while (pattern[r.row].length <= dest) pattern[r.row].push(0);
+    pattern[r.row][dest] = pattern[r.row][r.start + i] || 0;
+    placed++;
+  }
+  renderSequencer(); soDragPaint();
+  toast('Copied to next ' + r.len + ' steps');
+  return placed;
+}
+function soDragRepeatFill() {
+  const r = soDragRegion();
+  if (!r) return 0;
+  soDragSnapshot();
+  const total = patternLengthBars * 16;
+  const src = [];
+  for (let i = 0; i < r.len; i++) src.push(pattern[r.row][r.start + i] || 0);
+  let placed = 0;
+  for (let s = r.start; s < total; s++) {
+    while (pattern[r.row].length <= s) pattern[r.row].push(0);
+    pattern[r.row][s] = src[(s - r.start) % r.len];
+    placed++;
+  }
+  renderSequencer(); soDragPaint();
+  toast('Repeated across the pattern');
+  return placed;
+}
+function soDragClear() {
+  const r = soDragRegion();
+  if (!r) return;
+  soDragSnapshot();
+  for (let s = r.start; s <= r.end; s++) pattern[r.row][s] = 0;
+  renderSequencer(); soDragPaint();
+}
+function soQuickSave(name) {
+  const r = soDragRegion();
+  const rows = r
+    ? [{ track: trackDefs[r.row].id, steps: pattern[r.row].slice(r.start, r.end + 1) }]
+    : trackDefs.map((tr, i) => ({ track: tr.id, steps: (pattern[i] || []).slice() }));
+  const qp = {
+    id: 'qp' + Date.now().toString(36),
+    name: name || ('Quick pattern ' + (soQuickPatterns.length + 1)),
+    rows, created: Date.now(),
+  };
+  soQuickPatterns.push(qp);
+  soQuickPersist();
+  toast('Saved ' + qp.name);
+  return qp;
+}
+function soQuickApply(id, merge) {
+  const qp = soQuickPatterns.find(q => q.id === id);
+  if (!qp) return false;
+  soDragSnapshot();
+  qp.rows.forEach(row => {
+    const i = trackDefs.findIndex(t => t.id === row.track);
+    if (i < 0) return;
+    row.steps.forEach((v, s) => {
+      while (pattern[i].length <= s) pattern[i].push(0);
+      pattern[i][s] = merge ? Math.max(pattern[i][s] || 0, v) : v;
+    });
+  });
+  renderSequencer();
+  return true;
+}
+function soDragActionBar(show) {
+  let bar = $('#soDragBar');
+  if (!bar) {
+    bar = document.createElement('div');
+    bar.id = 'soDragBar';
+    bar.style.cssText = 'position:fixed;left:50%;transform:translateX(-50%);bottom:calc(76px + env(safe-area-inset-bottom));z-index:94;display:none;gap:6px;flex-wrap:wrap;justify-content:center;max-width:calc(100vw - 16px);background:rgba(9,9,11,.95);border:1px solid #27272a;border-radius:16px;padding:8px;box-shadow:0 12px 40px rgba(0,0,0,.7)';
+    document.body.appendChild(bar);
+  }
+  if (!show) { bar.style.display = 'none'; return; }
+  const r = soDragRegion();
+  bar.innerHTML =
+    '<span style="align-self:center;font-size:13px;font-weight:700;color:#facc15;padding:0 6px">' +
+      soEsc(trackDefs[r.row].name) + ' ' + r.len + ' steps</span>' +
+    [['copy', 'Copy to next'], ['fill', 'Repeat fill'], ['save', 'Save quick pattern'],
+     ['clear', 'Clear'], ['undo', 'Undo'], ['done', 'Done']]
+      .map(([id, label]) => '<button data-drag-act="' + id + '" style="' + SO_TT_BTN + '">' + label + '</button>').join('');
+  bar.style.display = 'flex';
+  bar.querySelectorAll('[data-drag-act]').forEach(b => b.onclick = () => {
+    const act = b.dataset.dragAct;
+    if (act === 'copy') soDragCopyToNext();
+    else if (act === 'fill') soDragRepeatFill();
+    else if (act === 'save') soQuickSave();
+    else if (act === 'clear') soDragClear();
+    else if (act === 'undo') { soDragUndoApply(); soDragPaint(); }
+    else if (act === 'done') { soDragSel = null; soDragPaint(); soDragActionBar(false); }
+  });
+}
+function soBuildDragCopy() {
+  if ($('#soDragStyle')) return;
+  const style = document.createElement('style');
+  style.id = 'soDragStyle';
+  style.textContent = '.pad.so-drag-sel{outline:2px solid #facc15;outline-offset:-2px;box-shadow:inset 0 0 0 100px rgba(250,204,21,.25)}';
+  document.head.appendChild(style);
+  const seq = $('#sequencer');
+  if (!seq) return;
+  let down = null, dragging = false, suppressClick = false;
+  seq.addEventListener('pointerdown', e => {
+    const pad = e.target.closest('.pad[data-t]');
+    if (!pad) return;
+    down = { row: Number(pad.dataset.t), step: Number(pad.dataset.s), x: e.clientX, y: e.clientY,
+      origVel: pattern[Number(pad.dataset.t)][Number(pad.dataset.s)] || 0 };
+    dragging = false;
+  }, true);
+  seq.addEventListener('pointermove', e => {
+    if (!down) return;
+    if (!dragging && Math.abs(e.clientX - down.x) > 24) {
+      dragging = true;
+      /* host toggles on pointerdown and vertical-drag sets velocity;
+         a horizontal region drag must not change the step */
+      pattern[down.row][down.step] = down.origVel;
+      if (typeof dragTrack !== 'undefined') dragTrack = -1;
+      renderSequencer();
+      soDragSel = { row: down.row, start: down.step, end: down.step };
+    }
+    if (dragging) {
+      const el = document.elementFromPoint(e.clientX, e.clientY);
+      const pad = el && el.closest ? el.closest('.pad[data-t]') : null;
+      if (pad && Number(pad.dataset.t) === down.row) {
+        soDragSel.end = Number(pad.dataset.s);
+        soDragPaint();
+      }
+      e.preventDefault();
+    }
+  }, true);
+  const finish = () => {
+    if (dragging) {
+      suppressClick = true;
+      setTimeout(() => { suppressClick = false; }, 350);
+      soDragActionBar(true);
+    }
+    down = null; dragging = false;
+  };
+  seq.addEventListener('pointerup', finish, true);
+  seq.addEventListener('pointercancel', finish, true);
+  seq.addEventListener('click', e => {
+    if (suppressClick) { e.stopPropagation(); e.preventDefault(); }
+  }, true);
+}
+SO.dragCopy = {
+  select: (row, start, end) => { soDragSel = { row, start, end }; soDragPaint(); soDragActionBar(true); },
+  region: soDragRegion, copyToNext: soDragCopyToNext, repeatFill: soDragRepeatFill,
+  clear: soDragClear, undo: soDragUndoApply,
+  saveQuick: soQuickSave, applyQuick: soQuickApply,
+  quickPatterns: () => soQuickPatterns,
+};
+
+
 /* ================= Settings — dynamics, display, layout =================
    Kyle, Dec 26 2026: mobile-friendly dynamics (Off / 25 / 50 / 75 / 100%
    velocity, desktop too), a Settings specificity switch to the fine
@@ -12565,6 +12761,7 @@ soBuildGuitarist();
 soBuildTunerMetro();
 soBuildBeatShade();
 soBuildTrackModes();
+soBuildDragCopy();
 soBuildSettings();
 renderSampleList();
 soJamInit();
