@@ -636,7 +636,9 @@ async function soSaveExtension() {
   }
   const meta = soSamples.map(s => ({ id: s.id, name: s.name, dur: s.dur, kind: s.kind, target: s.target, offset: s.offset, length: s.length, gain: s.gain, rootNote: s.rootNote }));
   const tx = db.transaction('projects', 'readwrite');
-  tx.objectStore('projects').put({ meta, instBuffers: ser, voices: Object.assign({}, soTrackVoices), bend: (typeof soBendSerialize === 'function') ? soBendSerialize() : {} }, 'autosave-so');
+  tx.objectStore('projects').put({ meta, instBuffers: ser, voices: Object.assign({}, soTrackVoices), bend: (typeof soBendSerialize === 'function') ? soBendSerialize() : {},
+    play: (typeof soPlaySerialize === 'function') ? soPlaySerialize() : null,
+    boards: (typeof soBoardsSerialize === 'function') ? soBoardsSerialize() : {} }, 'autosave-so');
 }
 async function soLoadExtension() {
   const db = await dbPromise;
@@ -670,6 +672,8 @@ async function soLoadExtension() {
   soPersistVoices();
   const vsel = $('#soVoice'); if (vsel) vsel.value = soTrackVoices[currentPianoTrack];
   if (typeof soBendLoad === 'function') soBendLoad(data.bend); // absent in old projects = empty curves
+  if (typeof soPlayLoad === 'function') soPlayLoad(data.play);
+  if (typeof soBoardsLoad === 'function') soBoardsLoad(data.boards);
   renderSampleList();
 }
 
@@ -1384,6 +1388,7 @@ function soJamMusicState() {
     littleHands: soLittleHands,
     voices: Object.assign({}, soTrackVoices),
     bend: (typeof soBendSerialize === 'function') ? soBendSerialize() : {},
+    play: (typeof soPlaySerialize === 'function') ? soPlaySerialize() : null,
     updatedAt: Date.now(),
   };
 }
@@ -1428,12 +1433,13 @@ function soJamApplyMusic(m) {
     if (typeof m.littleHands === 'boolean' && m.littleHands !== soLittleHands) soSetLittleHands(m.littleHands);
     if (m.voices && typeof m.voices === 'object') { for (const id of SO_SYNTH_IDS) if (SO_VOICE_BY_ID[m.voices[id]]) soTrackVoices[id] = m.voices[id]; soPersistVoices(); const vsel = $('#soVoice'); if (vsel) vsel.value = soTrackVoices[currentPianoTrack]; }
     if (m.bend && typeof soBendLoad === 'function') soBendLoad(m.bend);
+    if (m.play && typeof soPlayLoad === 'function') soPlayLoad(m.play);
     renderSequencer(); drawPianoNotes(); renderPiano(); renderChordBar();
   } finally { SOJ.applyingRemote = false; }
   SOJ.musicHash = soJamMusicHash();
 }
 function soJamMusicHash() {
-  try { return JSON.stringify({ bpm, timeSig, key: soKeyRoot, scale: $('#scale') ? $('#scale').value : 'Chromatic', pattern, pianoPattern, offbeat, sections: { enabled: sections.enabled, active: sections.active, bars: sections.bars }, littleHands: soLittleHands, voices: soTrackVoices, bend: (typeof soBendSerialize === 'function') ? soBendSerialize() : {} }); } catch (e) { return ''; }
+  try { return JSON.stringify({ bpm, timeSig, key: soKeyRoot, scale: $('#scale') ? $('#scale').value : 'Chromatic', pattern, pianoPattern, offbeat, sections: { enabled: sections.enabled, active: sections.active, bars: sections.bars }, littleHands: soLittleHands, voices: soTrackVoices, bend: (typeof soBendSerialize === 'function') ? soBendSerialize() : {}, play: (typeof soPlaySerialize === 'function') ? soPlaySerialize() : null }); } catch (e) { return ''; }
 }
 function soJamPublishMusic() {
   const s = soJamCur(); if (!s || SOJ.mode !== 'live' || SOJ.applyingRemote) return;
@@ -1730,7 +1736,7 @@ function soBuildLittleHands() {
   // re-render drops the CSS lock for a frame.
   document.addEventListener('click', e => {
     if (!soLittleHands) return;
-    if (e.target.closest('.inline-plugin-btn, .plugin-slot, #builtinList button, #loadWasmBtn, #openRack')) {
+    if (e.target.closest('.inline-plugin-btn, .plugin-slot, #builtinList button, #loadWasmBtn, #openRack, #soPedalboard button, #soPedalboard select, #soPedalboard input')) {
       e.preventDefault(); e.stopPropagation();
     }
   }, true);
@@ -1739,7 +1745,7 @@ function soBuildLittleHands() {
 }
 SO.littleHands = () => soLittleHands;
 SO.lhNote = soLhNote;
-SO.lhPlay = soLhPlay;
+SO.lhPlay = (...a) => soLhPlay(...a);
 SO.lhLastNote = () => soLhLastNote;
 SO.setLittleHands = soSetLittleHands;
 
@@ -2625,11 +2631,687 @@ SO.seqZoom = () => soSeqZoom;
 SO.setPianoZoom = soSetPianoZoom;
 SO.setSeqZoom = soSetSeqZoom;
 SO.view = soViewAction;
+/* ================= 7. Magic chord, arpeggiator, auto-play =================
+   All off by default; existing projects play identical until switched on.
+   Magic chord: one live key (MIDI / Little Hands) or piano-roll placement
+   becomes a full in-key chord. Arp: per synth track, held notes (MIDI or
+   magic-chord tones) cycle at a tempo-synced rate. Auto-play: per synth
+   track generative notes, scale-constrained and grid-quantized, seeded
+   deterministically by step so Jam sides generate the same line. */
+let soMagic = { on: false, type: 'auto' };
+const SO_ARP_DEFAULT = () => ({ on: false, pattern: 'up', rate: 16, octaves: 1, gate: 0.8 });
+let soArp = {}; SO_SYNTH_IDS.forEach(id => soArp[id] = SO_ARP_DEFAULT());
+let soAuto = { density: 0.5, tracks: {} };
+SO_SYNTH_IDS.forEach(id => soAuto.tracks[id] = false);
+
+function soMagicChordNotes(noteIdx) {
+  const root = soSnap ? soNearestScaleNote(noteIdx) : noteIdx;
+  let tones;
+  if (soMagic.type === 'auto') {
+    const sc = soScaleIntervals();
+    if (sc.length === 12) tones = [0, 4, 7];
+    else {
+      // diatonic triad: root + scale degrees +2, +4 above the root degree
+      const rootMidi = 60 + root;
+      const degOf = m => {
+        let best = 0, bd = 1e9;
+        for (let o = -1; o <= 2; o++) sc.forEach((iv, i) => {
+          const cand = 60 + soKeyRoot + iv + o * 12, d = Math.abs(cand - m);
+          if (d < bd) { bd = d; best = i + o * sc.length; }
+        });
+        return best;
+      };
+      const degNote = d => {
+        const o = Math.floor(d / sc.length), i = ((d % sc.length) + sc.length) % sc.length;
+        return 60 + soKeyRoot + sc[i] + o * 12 - 60;
+      };
+      const d0 = degOf(rootMidi);
+      tones = [degNote(d0), degNote(d0 + 2), degNote(d0 + 4)].map(n => n - root);
+    }
+  } else {
+    const shapes = { major: [0, 4, 7], minor: [0, 3, 7], dom7: [0, 4, 7, 10], sus: [0, 5, 7], add9: [0, 4, 7, 14] };
+    tones = shapes[soMagic.type] || shapes.major;
+  }
+  let notes = tones.map(t => root + t);
+  if (soSnap && soMagic.type !== 'auto') notes = notes.map(n => soNearestScaleNote(soClamp(n, 0, NOTES - 1)));
+  return [...new Set(notes.map(n => soClamp(n, 0, NOTES - 1)))].sort((a, b) => a - b);
+}
+/* Piano-roll placement becomes chord placement while Magic is on. */
+const _soToggleNoteMagic = toggleNote;
+toggleNote = function (step, note) {
+  if (!soMagic.on) { _soToggleNoteMagic(step, note); return; }
+  const chord = soMagicChordNotes(note);
+  const exists = pianoPattern.some(p => p.step === step && p.note === chord[0] && p.track === currentPianoTrack);
+  if (exists) {
+    pianoPattern = pianoPattern.filter(p => !(p.step === step && p.track === currentPianoTrack && chord.includes(p.note)));
+  } else {
+    chord.forEach(n => {
+      if (!pianoPattern.some(p => p.step === step && p.note === n && p.track === currentPianoTrack))
+        pianoPattern.push({ step, note: n, vel: 0.9, track: currentPianoTrack, len: 1 });
+    });
+  }
+  drawPianoNotes();
+  if (audioCtx) chord.forEach(n => playSynthNote(currentPianoTrack, n, audioCtx.currentTime, 0.2, 1));
+};
+
+/* --- arpeggiator engine --- */
+let soHeld = {}; // trackId -> Set of noteIdx
+SO_SYNTH_IDS.forEach(id => soHeld[id] = new Set());
+let soArpTimer = null, soArpNextTime = {}, soArpIndex = {};
+function soArpSequence(trackId) {
+  const cfg = soArp[trackId];
+  const held = [...(soHeld[trackId] || [])].sort((a, b) => a - b);
+  if (!held.length) return [];
+  let seq = [];
+  for (let o = 0; o < cfg.octaves; o++) held.forEach(n => seq.push(soClamp(n + o * 12, 0, NOTES - 1)));
+  seq = [...new Set(seq)];
+  if (cfg.pattern === 'down') seq.reverse();
+  else if (cfg.pattern === 'updown' && seq.length > 2) seq = seq.concat(seq.slice(1, -1).reverse());
+  return seq;
+}
+function soArpStepSeconds(trackId) {
+  const rate = soArp[trackId].rate; // 8, 16, or 12 (triplet 8ths = 3 per beat)
+  return 60 / bpm * (4 / rate);
+}
+function soArpTick() {
+  if (!audioCtx) return;
+  const ahead = audioCtx.currentTime + 0.12;
+  SO_SYNTH_IDS.forEach(trackId => {
+    const cfg = soArp[trackId];
+    if (!cfg.on || !soHeld[trackId].size) return;
+    if (!soArpNextTime[trackId] || soArpNextTime[trackId] < audioCtx.currentTime) soArpNextTime[trackId] = audioCtx.currentTime + 0.02;
+    while (soArpNextTime[trackId] < ahead) {
+      const seq = soArpSequence(trackId);
+      if (!seq.length) break;
+      const idx = soArpIndex[trackId] || 0;
+      const note = cfg.pattern === 'random' ? seq[Math.floor(Math.random() * seq.length)] : seq[idx % seq.length];
+      const gateSteps = Math.max(0.25, cfg.gate * (16 / cfg.rate));
+      playSynthNote(trackId, note, soArpNextTime[trackId], 0.85, gateSteps);
+      soArpLog.push({ trackId, note, time: soArpNextTime[trackId] }); if (soArpLog.length > 500) soArpLog.shift();
+      soArpIndex[trackId] = idx + 1;
+      soArpNextTime[trackId] += soArpStepSeconds(trackId);
+    }
+  });
+}
+let soArpLog = [];
+function soArpEnsureTimer() {
+  const anyOn = SO_SYNTH_IDS.some(id => soArp[id].on && soHeld[id].size);
+  if (anyOn && !soArpTimer) soArpTimer = setInterval(soArpTick, 25);
+  if (!anyOn && soArpTimer) { clearInterval(soArpTimer); soArpTimer = null; }
+}
+function soHeldNote(trackId, noteIdx, on) {
+  if (on) soHeld[trackId].add(noteIdx); else soHeld[trackId].delete(noteIdx);
+  if (!soHeld[trackId].size) { soArpIndex[trackId] = 0; soArpNextTime[trackId] = 0; }
+  soArpEnsureTimer();
+}
+
+/* --- auto-play: deterministic generative line per track --- */
+function soHash01(a, b, c) {
+  let h = (a * 374761393 + b * 668265263 + c * 2246822519) >>> 0;
+  h = (h ^ (h >> 13)) >>> 0; h = Math.imul(h, 1274126177) >>> 0;
+  return ((h ^ (h >> 16)) >>> 0) / 4294967296;
+}
+function soAutoNoteForStep(trackId, step) {
+  if (!soAuto.tracks[trackId]) return null;
+  if (typeof sectionSynthAwake === 'function' && !sectionSynthAwake(trackId)) return null;
+  const ti = SO_SYNTH_IDS.indexOf(trackId);
+  const density = soAuto.density;
+  const pos = step % 16, bar = Math.floor(step / 16);
+  // musical rhythm weighting: downbeats and offbeats likelier than 16th ghosts
+  const weight = pos % 4 === 0 ? 1 : pos % 2 === 0 ? 0.65 : 0.35;
+  if (soHash01(step, ti, 7) > density * weight) return null;
+  const sc = soScaleIntervals().length === 12 ? SO_SCALES['Pentatonic Major'] : soScaleIntervals();
+  const baseDeg = Math.floor(soHash01(bar, ti, 13) * sc.length);
+  const contour = [0, 2, 1, 3, 2, 4, 3, 2, 1, 2, 0, 1, 2, 3, 1, 0][pos];
+  const deg = baseDeg + contour;
+  const oct = Math.floor(deg / sc.length), idx = ((deg % sc.length) + sc.length) % sc.length;
+  const register = { synth: 12, synth_bass: 0, synth_pad: 7, synth_pluck: 14, synth_lead: 16 }[trackId] ?? 12;
+  const note = soClamp(register + soKeyRoot + sc[idx] + (oct - 1) * 12, 0, NOTES - 1);
+  const len = trackId === 'synth_pad' ? 8 : pos % 4 === 0 ? 3 : 1;
+  return { note, vel: 0.55 + soHash01(step, ti, 29) * 0.35, len };
+}
+const _soScheduleStepAuto = scheduleStep;
+scheduleStep = function (step, time, mode) {
+  _soScheduleStepAuto(step, time, mode);
+  if (!audioCtx) return;
+  SO_SYNTH_IDS.forEach(trackId => {
+    const n = soAutoNoteForStep(trackId, ((step % 128) + 128) % 128);
+    if (n) {
+      const prev = soSchedStep; soSchedStep = ((step % 128) + 128) % 128;
+      try { playSynthNote(trackId, n.note, time, n.vel, n.len); } finally { soSchedStep = prev; }
+      soAutoLog.push({ trackId, step, note: n.note }); if (soAutoLog.length > 500) soAutoLog.shift();
+    }
+  });
+};
+let soAutoLog = [];
+
+/* --- live input routing: MIDI + Little Hands through magic/arp --- */
+const _soOnMidiMagic = onMidi;
+onMidi = function (e) {
+  const [st, note, vel] = e.data;
+  const type = st & 0xf0;
+  const trackId = currentPianoTrack;
+  if (type === 0x80 || (type === 0x90 && vel === 0)) {
+    const notes = soMagic.on ? soMagicChordNotes(note - 60) : [soClamp(note - 60, 0, NOTES - 1)];
+    notes.forEach(n => soHeldNote(trackId, n, false));
+    return;
+  }
+  if (type === 0x90 && vel > 0) {
+    const raw = soClamp(note - 60, 0, NOTES - 1);
+    const notes = soMagic.on ? soMagicChordNotes(raw) : [raw];
+    if (soArp[trackId].on) {
+      notes.forEach(n => soHeldNote(trackId, n, true));
+      if (soRecMidi && isPlaying) _soOnMidiMagic(e); // recording still captures the played key
+      return;
+    }
+    if (soMagic.on) {
+      initAudio();
+      if (audioCtx) notes.forEach(n => playSynthNote(trackId, n, audioCtx.currentTime, vel / 127, 2));
+      if (soRecMidi && isPlaying) _soOnMidiMagic(e);
+      return;
+    }
+  }
+  _soOnMidiMagic(e);
+};
+const _soLhPlay = soLhPlay;
+soLhPlay = async function (rawIdx) {
+  const note = soLhNote(rawIdx);
+  const trackId = currentPianoTrack;
+  if (soArp[trackId].on || soMagic.on) {
+    await initAudio();
+    const notes = soMagic.on ? soMagicChordNotes(note) : [note];
+    if (soArp[trackId].on) {
+      soHeld[trackId] = new Set(notes);
+      soArpIndex[trackId] = 0; soArpNextTime[trackId] = 0;
+      soArpEnsureTimer();
+    } else if (audioCtx) {
+      notes.forEach(n => playSynthNote(trackId, n, audioCtx.currentTime, 0.9, 2));
+    }
+    const el = document.querySelector('#soLhKeys [data-note="' + note + '"]');
+    if (el) { el.classList.add('so-lh-hit'); setTimeout(() => el.classList.remove('so-lh-hit'), 180); }
+    soLhLastNote = note;
+    return note;
+  }
+  return _soLhPlay(rawIdx);
+};
+/* ================= 8. Amps + pedalboard =================
+   Per-track pedalboard inserted ahead of the existing plugin slots:
+   pre -> pedalboard -> WASM plugins -> EQ -> pan -> gain. Boards build
+   lazily on first pedal, so untouched tracks keep the exact host chain.
+   Little Hands lock covers the board like other FX controls. */
+const SO_AMP_MODELS = {
+  clean:   { name: 'Clean',     drive: 1.4, cab: 6500, bass: 2, mid: 0, treble: 3, level: 0.9 },
+  tweed:   { name: 'Tweed',     drive: 3.2, cab: 4800, bass: 4, mid: 3, treble: 1, level: 0.85 },
+  crunch:  { name: 'Crunch',    drive: 6,   cab: 4200, bass: 3, mid: 4, treble: 2, level: 0.8 },
+  highgain:{ name: 'High Gain', drive: 14,  cab: 3800, bass: 5, mid: -3, treble: 4, level: 0.72 },
+  bassamp: { name: 'Bass Amp',  drive: 2.2, cab: 2600, bass: 6, mid: 1, treble: -2, level: 0.95 },
+};
+const SO_PEDALS = {
+  amp:       { name: 'Amp',        color: '#b45309', params: [['gain', 'Gain', 0, 10, 5], ['bass', 'Bass', -10, 10, 0], ['mid', 'Mid', -10, 10, 0], ['treble', 'Treble', -10, 10, 0]] },
+  drive:     { name: 'Drive',      color: '#dc2626', params: [['gain', 'Gain', 0, 10, 5], ['tone', 'Tone', 0, 10, 6], ['level', 'Level', 0, 10, 7]] },
+  chorus:    { name: 'Chorus',     color: '#0891b2', params: [['rate', 'Rate', 0.1, 5, 1.2], ['depth', 'Depth', 0, 10, 5], ['mix', 'Mix', 0, 10, 5]] },
+  delay:     { name: 'Delay',      color: '#2563eb', params: [['time', 'Time', 0.05, 1, 0.33], ['feedback', 'Fbk', 0, 0.9, 0.35], ['mix', 'Mix', 0, 10, 4]] },
+  reverb:    { name: 'Reverb',     color: '#7c3aed', params: [['size', 'Size', 0.3, 4, 1.8], ['mix', 'Mix', 0, 10, 4]] },
+  tremolo:   { name: 'Tremolo',    color: '#059669', params: [['rate', 'Rate', 0.5, 12, 5], ['depth', 'Depth', 0, 10, 6]] },
+  phaser:    { name: 'Phaser',     color: '#db2777', params: [['rate', 'Rate', 0.05, 4, 0.6], ['depth', 'Depth', 0, 10, 6], ['mix', 'Mix', 0, 10, 5]] },
+  wah:       { name: 'Wah',        color: '#ca8a04', params: [['freq', 'Freq', 200, 2500, 800], ['q', 'Q', 0.5, 12, 5], ['auto', 'Auto', 0, 6, 0]] },
+  compressor:{ name: 'Comp',       color: '#475569', params: [['threshold', 'Thr', -48, 0, -18], ['ratio', 'Ratio', 1, 20, 4], ['attack', 'Atk', 0.001, 0.2, 0.01]] },
+  eq:        { name: 'EQ',         color: '#0d9488', params: [['low', 'Low', -12, 12, 0], ['mid', 'Mid', -12, 12, 0], ['high', 'High', -12, 12, 0]] },
+};
+let soBoards = {};      // trackId -> [{type,on,model?,params:{}}]
+let soBoardNodes = {};  // trackId -> {input, output, units:[{dry,wet,apply}]}
+let soBoardTrack = 'synth';
+
+function soPedalDefaults(type) {
+  const params = {};
+  SO_PEDALS[type].params.forEach(([id, , , , dflt]) => params[id] = dflt);
+  const p = { type, on: true, params };
+  if (type === 'amp') p.model = 'crunch';
+  return p;
+}
+function soImpulse(ctx, seconds, decay) {
+  const rate = ctx.sampleRate, len = Math.max(1, Math.floor(rate * seconds));
+  const buf = ctx.createBuffer(2, len, rate);
+  for (let c = 0; c < 2; c++) {
+    const d = buf.getChannelData(c);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+  }
+  return buf;
+}
+/* Build one pedal's graph in any context (live or offline for tests).
+   Returns {input, output, apply(pedal)} — dry/wet crossfade = stomp. */
+function soBuildPedal(ctx, pedal) {
+  const input = ctx.createGain(), output = ctx.createGain();
+  const dry = ctx.createGain(), wet = ctx.createGain();
+  input.connect(dry); dry.connect(output);
+  wet.connect(output);
+  const P = pedal.params;
+  let apply = () => {};
+  const chain = nodes => { let last = input; nodes.forEach(n => { last.connect(n); last = n; }); last.connect(wet); };
+  switch (pedal.type) {
+    case 'amp': {
+      const pre = ctx.createGain(), shaper = ctx.createWaveShaper();
+      const bass = ctx.createBiquadFilter(); bass.type = 'lowshelf'; bass.frequency.value = 110;
+      const mid = ctx.createBiquadFilter(); mid.type = 'peaking'; mid.frequency.value = 650; mid.Q.value = 0.8;
+      const treb = ctx.createBiquadFilter(); treb.type = 'highshelf'; treb.frequency.value = 3400;
+      const cab = ctx.createBiquadFilter(); cab.type = 'lowpass'; cab.Q.value = 0.6;
+      const hp = ctx.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 70;
+      const level = ctx.createGain();
+      chain([pre, shaper, bass, mid, treb, cab, hp, level]);
+      apply = p => {
+        const m = SO_AMP_MODELS[p.model] || SO_AMP_MODELS.crunch;
+        const drive = m.drive * (0.25 + p.params.gain / 10 * 1.5);
+        pre.gain.value = 1 + p.params.gain / 10 * 2.2;
+        shaper.curve = soDriveCurve(Math.max(1.05, drive));
+        bass.gain.value = m.bass + p.params.bass;
+        mid.gain.value = m.mid + p.params.mid;
+        treb.gain.value = m.treble + p.params.treble;
+        cab.frequency.value = m.cab;
+        level.gain.value = m.level;
+      };
+      break;
+    }
+    case 'drive': {
+      const pre = ctx.createGain(), shaper = ctx.createWaveShaper();
+      const tone = ctx.createBiquadFilter(); tone.type = 'lowpass';
+      const level = ctx.createGain();
+      chain([pre, shaper, tone, level]);
+      apply = p => {
+        pre.gain.value = 1 + p.params.gain / 10 * 3;
+        shaper.curve = soDriveCurve(1.2 + p.params.gain * 1.1);
+        tone.frequency.value = 900 + p.params.tone / 10 * 6500;
+        level.gain.value = 0.25 + p.params.level / 10 * 0.85;
+      };
+      break;
+    }
+    case 'chorus': {
+      const delay = ctx.createDelay(0.06); delay.delayTime.value = 0.02;
+      const lfo = ctx.createOscillator(), depth = ctx.createGain();
+      lfo.connect(depth); depth.connect(delay.delayTime); lfo.start();
+      const mixG = ctx.createGain();
+      input.connect(delay); delay.connect(mixG); mixG.connect(wet);
+      apply = p => {
+        lfo.frequency.value = p.params.rate;
+        depth.gain.value = p.params.depth / 10 * 0.006;
+        mixG.gain.value = p.params.mix / 10;
+      };
+      break;
+    }
+    case 'delay': {
+      const delay = ctx.createDelay(2), fb = ctx.createGain(), mixG = ctx.createGain();
+      input.connect(delay); delay.connect(fb); fb.connect(delay);
+      delay.connect(mixG); mixG.connect(wet);
+      apply = p => {
+        delay.delayTime.value = p.params.time;
+        fb.gain.value = p.params.feedback;
+        mixG.gain.value = p.params.mix / 10;
+      };
+      break;
+    }
+    case 'reverb': {
+      const conv = ctx.createConvolver(), mixG = ctx.createGain();
+      input.connect(conv); conv.connect(mixG); mixG.connect(wet);
+      let lastSize = 0;
+      apply = p => {
+        if (Math.abs(p.params.size - lastSize) > 0.05) { conv.buffer = soImpulse(ctx, p.params.size, 2.2); lastSize = p.params.size; }
+        mixG.gain.value = p.params.mix / 10;
+      };
+      break;
+    }
+    case 'tremolo': {
+      const g = ctx.createGain(), lfo = ctx.createOscillator(), depth = ctx.createGain();
+      lfo.connect(depth); depth.connect(g.gain); lfo.start();
+      chain([g]);
+      apply = p => {
+        lfo.frequency.value = p.params.rate;
+        const d = p.params.depth / 10 * 0.5;
+        g.gain.value = 1 - d;
+        depth.gain.value = d;
+      };
+      break;
+    }
+    case 'phaser': {
+      const stages = [0, 1, 2, 3].map(() => { const f = ctx.createBiquadFilter(); f.type = 'allpass'; f.Q.value = 0.9; return f; });
+      const lfo = ctx.createOscillator(), depth = ctx.createGain(), mixG = ctx.createGain();
+      lfo.connect(depth); stages.forEach(f => depth.connect(f.frequency)); lfo.start();
+      let last = input; stages.forEach(f => { last.connect(f); last = f; });
+      last.connect(mixG); mixG.connect(wet);
+      apply = p => {
+        lfo.frequency.value = p.params.rate;
+        stages.forEach((f, i) => f.frequency.value = 350 * Math.pow(1.7, i));
+        depth.gain.value = p.params.depth / 10 * 700;
+        mixG.gain.value = p.params.mix / 10;
+      };
+      break;
+    }
+    case 'wah': {
+      const bp = ctx.createBiquadFilter(); bp.type = 'bandpass';
+      const lfo = ctx.createOscillator(), depth = ctx.createGain();
+      lfo.connect(depth); depth.connect(bp.frequency); lfo.start();
+      const boost = ctx.createGain(); boost.gain.value = 1.6;
+      chain([bp, boost]);
+      apply = p => {
+        bp.frequency.value = p.params.freq;
+        bp.Q.value = p.params.q;
+        lfo.frequency.value = Math.max(0.01, p.params.auto);
+        depth.gain.value = p.params.auto > 0 ? p.params.freq * 0.55 : 0;
+      };
+      break;
+    }
+    case 'compressor': {
+      const comp = ctx.createDynamicsCompressor();
+      chain([comp]);
+      apply = p => {
+        comp.threshold.value = p.params.threshold;
+        comp.ratio.value = p.params.ratio;
+        comp.attack.value = p.params.attack;
+        comp.release.value = 0.24;
+      };
+      break;
+    }
+    case 'eq': {
+      const low = ctx.createBiquadFilter(); low.type = 'lowshelf'; low.frequency.value = 140;
+      const mid = ctx.createBiquadFilter(); mid.type = 'peaking'; mid.frequency.value = 1000; mid.Q.value = 0.9;
+      const high = ctx.createBiquadFilter(); high.type = 'highshelf'; high.frequency.value = 5200;
+      chain([low, mid, high]);
+      apply = p => { low.gain.value = p.params.low; mid.gain.value = p.params.mid; high.gain.value = p.params.high; };
+      break;
+    }
+  }
+  const setOn = on => {
+    const t = ctx.currentTime;
+    dry.gain.setTargetAtTime(on ? 0 : 1, t, 0.012);
+    wet.gain.setTargetAtTime(on ? 1 : 0, t, 0.012);
+  };
+  apply(pedal);
+  dry.gain.value = pedal.on ? 0 : 1;
+  wet.gain.value = pedal.on ? 1 : 0;
+  return { input, output, apply, setOn };
+}
+function soBoardRebuild(trackId) {
+  if (!audioCtx || !tracks[trackId]) return;
+  const board = soBoards[trackId] || [];
+  const old = soBoardNodes[trackId];
+  if (old) { try { old.input.disconnect(); old.output.disconnect(); } catch (e) {} }
+  if (!board.length) { delete soBoardNodes[trackId]; rebuildTrackChain(trackId); return; }
+  const input = audioCtx.createGain(), output = audioCtx.createGain();
+  let last = input;
+  const units = board.map(pedal => {
+    const unit = soBuildPedal(audioCtx, pedal);
+    last.connect(unit.input); last = unit.output;
+    return unit;
+  });
+  last.connect(output);
+  soBoardNodes[trackId] = { input, output, units };
+  rebuildTrackChain(trackId); // wrap inserts board ahead of plugin slots
+}
+/* Insert pedalboard between pre and the plugin chain on every rebuild. */
+const _soRebuildTrackChain = rebuildTrackChain;
+rebuildTrackChain = function (id) {
+  _soRebuildTrackChain(id);
+  const board = soBoardNodes[id];
+  const t = tracks[id];
+  if (!board || !t) return;
+  try { t.pre.disconnect(); } catch (e) {}
+  t.pre.connect(board.input);
+  const firstPlugin = t.pluginNodes.find(n => n);
+  try { board.output.disconnect(); } catch (e) {}
+  board.output.connect(firstPlugin || t.eqLow);
+  if (window.revSend) t.pre.connect(revSend);
+  if (window.delSend) t.pre.connect(delSend);
+};
+/* ---------- play panel UI (magic / arp / auto) ---------- */
+function soToggleBtn(id, label, on) {
+  return '<button id="' + id + '" aria-pressed="' + on + '" class="h-7 px-2.5 rounded-lg border text-xs font-medium transition ' +
+    (on ? 'bg-emerald-600 border-emerald-500 text-white' : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-300') + '">' + label + '</button>';
+}
+function soBuildPlayPanel() {
+  const chords = $('#soChords');
+  if (!chords || $('#soPlayPanel')) return;
+  const panel = document.createElement('div');
+  panel.id = 'soPlayPanel';
+  panel.className = 'flex items-center gap-2 flex-wrap mt-2';
+  panel.innerHTML =
+    '<span class="text-[10px] text-zinc-500 uppercase">Magic</span>' +
+    soToggleBtn('soMagicBtn', 'Chord', soMagic.on) +
+    '<select id="soMagicType" class="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
+      '<option value="auto">Auto</option><option value="major">Major</option><option value="minor">Minor</option>' +
+      '<option value="dom7">7th</option><option value="sus">Sus</option><option value="add9">Add9</option></select>' +
+    '<span class="text-zinc-700">|</span>' +
+    '<span class="text-[10px] text-zinc-500 uppercase">Arp</span>' +
+    soToggleBtn('soArpBtn', 'Arp', false) +
+    '<select id="soArpPattern" class="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
+      '<option value="up">Up</option><option value="down">Down</option><option value="updown">Up-Down</option><option value="random">Random</option></select>' +
+    '<select id="soArpRate" class="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
+      '<option value="8">1/8</option><option value="16" selected>1/16</option><option value="12">1/8T</option></select>' +
+    '<select id="soArpOct" class="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
+      '<option value="1">1 oct</option><option value="2">2 oct</option><option value="3">3 oct</option></select>' +
+    '<label class="flex items-center gap-1 text-[11px] text-zinc-400">Gate <input id="soArpGate" type="range" min="10" max="100" value="80" class="knob so-range"></label>' +
+    '<span class="text-zinc-700">|</span>' +
+    '<span class="text-[10px] text-zinc-500 uppercase">Auto</span>' +
+    SO_SYNTH_IDS.map(id => '<button data-so-auto="' + id + '" aria-pressed="false" class="h-7 px-2 rounded-lg border text-[11px] font-medium transition bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-300">' + SO_SYNTH_LABELS[id] + '</button>').join('') +
+    '<label class="flex items-center gap-1 text-[11px] text-zinc-400">Density <input id="soAutoDensity" type="range" min="0" max="100" value="50" class="knob so-range"></label>';
+  chords.parentNode.insertBefore(panel, chords.nextSibling);
+
+  const paintToggle = (btn, on) => {
+    btn.setAttribute('aria-pressed', String(on));
+    btn.className = btn.className.replace(/bg-\S+|border-\S+|text-\S+/g, '').trim() +
+      ' ' + (on ? 'bg-emerald-600 border-emerald-500 text-white' : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-300');
+  };
+  panel._paintToggle = paintToggle;
+  $('#soMagicBtn').onclick = () => { soMagic.on = !soMagic.on; paintToggle($('#soMagicBtn'), soMagic.on); };
+  $('#soMagicType').onchange = e => { soMagic.type = e.target.value; };
+  const arpCfg = () => soArp[currentPianoTrack];
+  $('#soArpBtn').onclick = () => {
+    arpCfg().on = !arpCfg().on;
+    paintToggle($('#soArpBtn'), arpCfg().on);
+    if (!arpCfg().on) { soHeld[currentPianoTrack].clear(); }
+    soArpEnsureTimer();
+  };
+  $('#soArpPattern').onchange = e => { arpCfg().pattern = e.target.value; };
+  $('#soArpRate').onchange = e => { arpCfg().rate = +e.target.value; };
+  $('#soArpOct').onchange = e => { arpCfg().octaves = +e.target.value; };
+  $('#soArpGate').oninput = e => { arpCfg().gate = +e.target.value / 100; };
+  panel.querySelectorAll('[data-so-auto]').forEach(b => b.onclick = () => {
+    const id = b.dataset.soAuto;
+    soAuto.tracks[id] = !soAuto.tracks[id];
+    paintToggle(b, soAuto.tracks[id]);
+  });
+  $('#soAutoDensity').oninput = e => { soAuto.density = +e.target.value / 100; };
+  const trackSel = $('#pianoTrackSelect');
+  if (trackSel) trackSel.addEventListener('change', soRefreshPlayPanel);
+  soRefreshPlayPanel();
+}
+function soRefreshPlayPanel() {
+  const panel = $('#soPlayPanel');
+  if (!panel || !panel._paintToggle) return;
+  const paint = panel._paintToggle;
+  paint($('#soMagicBtn'), soMagic.on);
+  $('#soMagicType').value = soMagic.type;
+  const cfg = soArp[currentPianoTrack];
+  paint($('#soArpBtn'), cfg.on);
+  $('#soArpPattern').value = cfg.pattern;
+  $('#soArpRate').value = String(cfg.rate);
+  $('#soArpOct').value = String(cfg.octaves);
+  $('#soArpGate').value = Math.round(cfg.gate * 100);
+  panel.querySelectorAll('[data-so-auto]').forEach(b => paint(b, !!soAuto.tracks[b.dataset.soAuto]));
+  $('#soAutoDensity').value = Math.round(soAuto.density * 100);
+}
+
+/* ---------- pedalboard UI ---------- */
+function soBuildPedalboard() {
+  const tab = $('#tab-plugins');
+  if (!tab || $('#soPedalboard')) return;
+  const style = document.createElement('style');
+  style.textContent =
+    'body.so-lh-locked #soPedalboard button,body.so-lh-locked #soPedalboard select,body.so-lh-locked #soPedalboard input{opacity:.3;pointer-events:none}' +
+    '.so-pedal{scroll-snap-align:start}';
+  document.head.appendChild(style);
+  const panel = document.createElement('div');
+  panel.id = 'soPedalboard';
+  panel.className = 'p-3 sm:p-4 max-w-[1100px] mx-auto';
+  const trackOpts = () => {
+    const ids = (typeof trackDefs !== 'undefined' ? trackDefs.map(t => t.id) : []).concat(SO_SYNTH_IDS);
+    return ids.map(id => {
+      const def = (typeof trackDefs !== 'undefined' ? trackDefs.find(t => t.id === id) : null);
+      const label = def ? def.name : SO_SYNTH_LABELS[id];
+      return '<option value="' + id + '"' + (id === soBoardTrack ? ' selected' : '') + '>' + label + '</option>';
+    }).join('');
+  };
+  panel.innerHTML =
+    '<div class="p-4 rounded-2xl bg-zinc-950/70 border border-zinc-900">' +
+      '<div class="flex items-center gap-2 flex-wrap mb-3">' +
+        '<h3 class="font-semibold">Pedalboard</h3>' +
+        '<select id="soBoardTrackSel" class="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' + trackOpts() + '</select>' +
+        '<div class="flex-1"></div>' +
+        '<select id="soPedalAddSel" class="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
+          Object.entries(SO_PEDALS).map(([id, d]) => '<option value="' + id + '">' + d.name + '</option>').join('') +
+        '</select>' +
+        '<button id="soPedalAddBtn" class="h-7 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium">Add</button>' +
+      '</div>' +
+      '<div id="soBoardStrip" class="flex gap-2 overflow-x-auto pb-2" style="scroll-snap-type:x proximity"></div>' +
+    '</div>';
+  tab.insertBefore(panel, tab.firstChild);
+  $('#soBoardTrackSel').onchange = e => { soBoardTrack = e.target.value; soRenderBoard(); };
+  $('#soPedalAddBtn').onclick = async () => {
+    await initAudio();
+    const type = $('#soPedalAddSel').value;
+    (soBoards[soBoardTrack] = soBoards[soBoardTrack] || []).push(soPedalDefaults(type));
+    soBoardRebuild(soBoardTrack);
+    soRenderBoard();
+  };
+  soRenderBoard();
+}
+function soRenderBoard() {
+  const strip = $('#soBoardStrip');
+  if (!strip) return;
+  const board = soBoards[soBoardTrack] || [];
+  if (!board.length) {
+    strip.innerHTML = '<div class="text-xs text-zinc-500 py-3">No pedals on this track.</div>';
+    return;
+  }
+  strip.innerHTML = '';
+  board.forEach((pedal, i) => {
+    const def = SO_PEDALS[pedal.type];
+    const card = document.createElement('div');
+    card.className = 'so-pedal shrink-0 w-[132px] rounded-xl border p-2 ' + (pedal.on ? 'border-zinc-700 bg-zinc-900' : 'border-zinc-900 bg-zinc-950 opacity-60');
+    card.style.borderTop = '3px solid ' + def.color;
+    let html =
+      '<div class="flex items-center justify-between mb-1">' +
+        '<span class="text-xs font-bold tracking-wide">' + def.name + '</span>' +
+        '<button data-act="remove" title="Remove" class="text-zinc-500 hover:text-white text-sm leading-none px-1">×</button>' +
+      '</div>';
+    if (pedal.type === 'amp') {
+      html += '<select data-act="model" class="w-full h-6 mb-1 px-1 rounded bg-zinc-950 border border-zinc-800 text-[11px]">' +
+        Object.entries(SO_AMP_MODELS).map(([id, m]) => '<option value="' + id + '"' + (pedal.model === id ? ' selected' : '') + '>' + m.name + '</option>').join('') +
+        '</select>';
+    }
+    def.params.forEach(([id, label, min, max]) => {
+      html += '<label class="block text-[10px] text-zinc-400 mt-1">' + label +
+        '<input data-param="' + id + '" type="range" min="' + min + '" max="' + max + '" step="' + ((max - min) / 100) + '" value="' + pedal.params[id] + '" class="knob w-full"></label>';
+    });
+    html +=
+      '<div class="flex items-center justify-between mt-2">' +
+        '<button data-act="left" title="Move left" class="h-6 w-6 rounded bg-zinc-950 border border-zinc-800 text-xs" ' + (i === 0 ? 'disabled style="opacity:.3"' : '') + '>‹</button>' +
+        '<button data-act="stomp" aria-pressed="' + pedal.on + '" title="On/off" class="h-6 w-6 rounded-full border-2 ' + (pedal.on ? 'bg-emerald-500 border-emerald-300' : 'bg-zinc-800 border-zinc-600') + '"></button>' +
+        '<button data-act="right" title="Move right" class="h-6 w-6 rounded bg-zinc-950 border border-zinc-800 text-xs" ' + (i === board.length - 1 ? 'disabled style="opacity:.3"' : '') + '>›</button>' +
+      '</div>';
+    card.innerHTML = html;
+    card.querySelectorAll('[data-param]').forEach(inp => inp.oninput = () => {
+      pedal.params[inp.dataset.param] = +inp.value;
+      const unit = soBoardNodes[soBoardTrack] && soBoardNodes[soBoardTrack].units[i];
+      if (unit) unit.apply(pedal);
+    });
+    const modelSel = card.querySelector('[data-act="model"]');
+    if (modelSel) modelSel.onchange = () => {
+      pedal.model = modelSel.value;
+      const unit = soBoardNodes[soBoardTrack] && soBoardNodes[soBoardTrack].units[i];
+      if (unit) unit.apply(pedal);
+    };
+    card.querySelector('[data-act="stomp"]').onclick = async () => {
+      await initAudio();
+      pedal.on = !pedal.on;
+      const unit = soBoardNodes[soBoardTrack] && soBoardNodes[soBoardTrack].units[i];
+      if (unit) unit.setOn(pedal.on); else soBoardRebuild(soBoardTrack);
+      soRenderBoard();
+    };
+    card.querySelector('[data-act="remove"]').onclick = () => {
+      board.splice(i, 1);
+      soBoardRebuild(soBoardTrack);
+      soRenderBoard();
+    };
+    const move = dir => {
+      const j = i + dir;
+      if (j < 0 || j >= board.length) return;
+      [board[i], board[j]] = [board[j], board[i]];
+      soBoardRebuild(soBoardTrack);
+      soRenderBoard();
+    };
+    card.querySelector('[data-act="left"]').onclick = () => move(-1);
+    card.querySelector('[data-act="right"]').onclick = () => move(1);
+    strip.appendChild(card);
+  });
+}
+/* ---------- play/board persistence ---------- */
+function soPlaySerialize() {
+  return {
+    magic: Object.assign({}, soMagic),
+    arp: JSON.parse(JSON.stringify(soArp)),
+    auto: { density: soAuto.density, tracks: Object.assign({}, soAuto.tracks) },
+  };
+}
+function soPlayLoad(data) {
+  if (!data || typeof data !== 'object') return;
+  if (data.magic) { soMagic.on = !!data.magic.on; if (data.magic.type) soMagic.type = data.magic.type; }
+  if (data.arp) SO_SYNTH_IDS.forEach(id => {
+    if (data.arp[id]) soArp[id] = Object.assign(SO_ARP_DEFAULT(), data.arp[id]);
+  });
+  if (data.auto) {
+    if (typeof data.auto.density === 'number') soAuto.density = soClamp(data.auto.density, 0, 1);
+    if (data.auto.tracks) SO_SYNTH_IDS.forEach(id => soAuto.tracks[id] = !!data.auto.tracks[id]);
+  }
+  soRefreshPlayPanel();
+}
+function soBoardsSerialize() {
+  const out = {};
+  for (const id in soBoards) if (soBoards[id].length) out[id] = JSON.parse(JSON.stringify(soBoards[id]));
+  return out;
+}
+function soBoardsLoad(data) {
+  const prev = Object.keys(soBoards);
+  soBoards = {};
+  if (data && typeof data === 'object') {
+    for (const id in data) {
+      if (!Array.isArray(data[id])) continue;
+      soBoards[id] = data[id].filter(p => p && SO_PEDALS[p.type]).map(p => {
+        const d = soPedalDefaults(p.type);
+        d.on = p.on !== false;
+        if (p.model && SO_AMP_MODELS[p.model]) d.model = p.model;
+        Object.assign(d.params, p.params || {});
+        return d;
+      });
+      if (!soBoards[id].length) delete soBoards[id];
+    }
+  }
+  if (audioCtx) [...new Set(prev.concat(Object.keys(soBoards)))].forEach(id => soBoardRebuild(id));
+  soRenderBoard();
+}
+SO.magic = () => Object.assign({}, soMagic);
+SO.magicChord = soMagicChordNotes;
+SO.arp = () => JSON.parse(JSON.stringify(soArp));
+SO.arpLog = () => soArpLog.slice();
+SO.auto = () => JSON.parse(JSON.stringify(soAuto));
+SO.autoLog = () => soAutoLog.slice();
+SO.autoNoteForStep = soAutoNoteForStep;
+SO.boards = () => soBoardsSerialize();
+SO.buildPedal = soBuildPedal;
 /* ================= Init ================= */
 soBuildSamplePanel();
 soBuildPianoControls();
 soBuildVoicePicker();
 soBuildTools();
+soBuildPlayPanel();
+soBuildPedalboard();
 soBuildLittleHands();
 soBuildTapTempo();
 soBuildScope();
