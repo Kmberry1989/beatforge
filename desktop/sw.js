@@ -1,5 +1,5 @@
 /* Sounding Out desktop — offline app shell. Bump CACHE on every shell change. */
-const CACHE = 'beatforge-desktop-v7';
+const CACHE = 'beatforge-desktop-v8';
 const ASSETS = ['./', './index.html', './sounding-out.js', './manifest.webmanifest', './icon-192.png', './icon-512.png'];
 /* CDN shell dependencies (Tailwind + fonts) are runtime-cached so the
    installed app still renders styled offline after its first online load. */

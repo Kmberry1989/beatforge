@@ -4704,6 +4704,705 @@ SO.chordName = () => soChordName(soFretPitches());
 SO.strumLog = () => soStrumLog.slice();
 SO.setFretShape = shape => { soFret.shape = shape.slice(); soFretRender(); };
 SO.setCapo = c => { soFret.capo = c; soFretRender(); };
+/* ================= 13. DJ decks — mixing / scratching / effects =================
+   Two decks (A/B) in their own tab. Load audio files, Samples-panel
+   samples/takes, or a captured 1-bar loop of the playing project.
+   Playback is a granular scheduler: short windowed grains read from the
+   buffer (or its reversed copy) at a hand-controlled rate, so dragging
+   the platter/waveform scratches forward AND backward with pitch
+   following the hand, vinyl-style. Release resumes tempo. No key lock.
+   Per deck: tempo, cue, sync, 3-band EQ, gain, channel fader, filter
+   sweep, echo/verb/flange/crush/gate (pedalboard units reused where
+   clean), brake, spinback, loop rolls. Crossfader with smooth/sharp
+   curves. Mix records to a download and into Samples. */
+const SO_DJ_FX = [
+  ['echo', 'Echo'], ['verb', 'Verb'], ['flange', 'Flange'],
+  ['crush', 'Crush'], ['gate', 'Gate'],
+];
+let soDjSettings = { cross: 0, curve: 'smooth', master: 0.9, decks: {} };
+try { Object.assign(soDjSettings, JSON.parse(localStorage.getItem('so-dj') || '{}')); } catch (e) {}
+function soDjPersist() {
+  soDjSettings.decks = {};
+  for (const d of soDjDecks) soDjSettings.decks[d.id] = {
+    tempo: d.tempo, gain: d.gain, fader: d.fader, eq: d.eq, filter: d.filter,
+    fx: Object.assign({}, d.fx), bpmManual: d.bpmManual || 0,
+  };
+  try { localStorage.setItem('so-dj', JSON.stringify(soDjSettings)); } catch (e) {}
+}
+function soDjDeckState(id) {
+  const s = (soDjSettings.decks || {})[id] || {};
+  return {
+    id, buffer: null, revBuffer: null, name: '', peaks: null,
+    pos: 0, cue: 0, playing: false, tempo: s.tempo || 1,
+    gain: s.gain != null ? s.gain : 1, fader: s.fader != null ? s.fader : 0.85,
+    eq: Object.assign({ low: 0, mid: 0, high: 0 }, s.eq || {}),
+    filter: s.filter || 0,
+    fx: Object.assign({ echo: false, verb: false, flange: false, crush: false, gate: false }, s.fx || {}),
+    bpm: 0, bpmManual: s.bpmManual || 0, tapTimes: [],
+    scratching: false, scratchRate: 0, wasPlaying: false,
+    brake: null, spin: null, roll: null, loop: false,
+    nextGrain: 0, nodes: null, els: {},
+  };
+}
+const soDjDecks = [soDjDeckState('A'), soDjDeckState('B')];
+let soDjNodes = null;      // {master, recordDest}
+let soDjTimer = null, soDjRaf = null, soDjRecorder = null;
+
+function soDjCrossGains(x, curve) {
+  x = soClamp(x, -1, 1);
+  if (curve === 'sharp') {
+    return [x <= 0 ? 1 : Math.max(0, 1 - x * 3), x >= 0 ? 1 : Math.max(0, 1 + x * 3)];
+  }
+  const a = (x + 1) / 2 * Math.PI / 2; // constant-power
+  return [Math.cos(a), Math.sin(a)];
+}
+function soDjCrushUnit(ctx) {
+  const input = ctx.createGain(), output = ctx.createGain();
+  const dry = ctx.createGain(), wet = ctx.createGain();
+  input.connect(dry); dry.connect(output); wet.connect(output);
+  const shaper = ctx.createWaveShaper();
+  const curve = new Float32Array(1024), steps = 14;
+  for (let i = 0; i < 1024; i++) {
+    const v = i / 512 - 1;
+    curve[i] = Math.round(v * steps) / steps;
+  }
+  shaper.curve = curve;
+  const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 5200;
+  const boost = ctx.createGain(); boost.gain.value = 1.15;
+  input.connect(shaper); shaper.connect(lp); lp.connect(boost); boost.connect(wet);
+  const setOn = on => {
+    const t = ctx.currentTime;
+    dry.gain.setTargetAtTime(on ? 0 : 1, t, 0.012);
+    wet.gain.setTargetAtTime(on ? 1 : 0, t, 0.012);
+  };
+  dry.gain.value = 1; wet.gain.value = 0;
+  return { input, output, setOn, apply: () => {} };
+}
+/* One deck's FX insert chain in any context (live or offline tests).
+   Reuses pedalboard units: delay=echo, reverb, chorus=flange,
+   tremolo=gate. Returns {input, output, units:{echo,verb,flange,crush,gate}}. */
+function soDjBuildFx(ctx, fxState) {
+  const input = ctx.createGain(), output = ctx.createGain();
+  const mk = (type, params) => soBuildPedal(ctx, { type, on: !!fxState[type === 'delay' ? 'echo' : type === 'reverb' ? 'verb' : type === 'chorus' ? 'flange' : 'gate'], params });
+  const units = {
+    echo: mk('delay', { time: 0.375, feedback: 0.42, mix: 5 }),
+    verb: mk('reverb', { size: 2.2, mix: 5 }),
+    flange: mk('chorus', { rate: 0.35, depth: 8, mix: 7 }),
+    crush: soDjCrushUnit(ctx),
+    gate: mk('tremolo', { rate: 8, depth: 10 }),
+  };
+  if (fxState.crush) { units.crush.setOn(true); }
+  let last = input;
+  for (const k of ['echo', 'verb', 'flange', 'crush', 'gate']) {
+    last.connect(units[k].input); last = units[k].output;
+  }
+  last.connect(output);
+  return { input, output, units };
+}
+async function soDjEnsureAudio() {
+  await initAudio();
+  if (audioCtx.state === 'suspended') await audioCtx.resume();
+  if (soDjNodes) return;
+  const master = audioCtx.createGain();
+  master.gain.value = soDjSettings.master;
+  master.connect(masterGain);
+  soDjNodes = { master };
+  for (const d of soDjDecks) {
+    const input = audioCtx.createGain();
+    const eqLow = audioCtx.createBiquadFilter(); eqLow.type = 'lowshelf'; eqLow.frequency.value = 140;
+    const eqMid = audioCtx.createBiquadFilter(); eqMid.type = 'peaking'; eqMid.frequency.value = 1000; eqMid.Q.value = 0.9;
+    const eqHigh = audioCtx.createBiquadFilter(); eqHigh.type = 'highshelf'; eqHigh.frequency.value = 5200;
+    const filter = audioCtx.createBiquadFilter(); filter.type = 'lowpass'; filter.frequency.value = 20000; filter.Q.value = 0.8;
+    const trim = audioCtx.createGain();
+    const fx = soDjBuildFx(audioCtx, d.fx);
+    const fader = audioCtx.createGain();
+    const cross = audioCtx.createGain();
+    const analyser = audioCtx.createAnalyser(); analyser.fftSize = 2048;
+    input.connect(eqLow); eqLow.connect(eqMid); eqMid.connect(eqHigh);
+    eqHigh.connect(filter); filter.connect(trim); trim.connect(fx.input);
+    fx.output.connect(fader); fader.connect(cross); cross.connect(master);
+    cross.connect(analyser);
+    d.nodes = { input, eqLow, eqMid, eqHigh, filter, trim, fx, fader, cross, analyser };
+    soDjApplyDeck(d);
+  }
+  soDjApplyCross();
+}
+function soDjApplyDeck(d) {
+  if (!d.nodes) return;
+  const n = d.nodes;
+  n.eqLow.gain.value = d.eq.low; n.eqMid.gain.value = d.eq.mid; n.eqHigh.gain.value = d.eq.high;
+  n.trim.gain.value = d.gain;
+  n.fader.gain.value = d.fader * d.fader;
+  if (d.filter === 0) { n.filter.type = 'lowpass'; n.filter.frequency.value = 20000; }
+  else if (d.filter > 0) { n.filter.type = 'lowpass'; n.filter.frequency.value = 20000 * Math.pow(120 / 20000, d.filter); }
+  else { n.filter.type = 'highpass'; n.filter.frequency.value = 20 * Math.pow(6000 / 20, -d.filter); }
+  for (const [k] of SO_DJ_FX) n.fx.units[k].setOn(!!d.fx[k]);
+}
+function soDjApplyCross() {
+  const [ga, gb] = soDjCrossGains(soDjSettings.cross, soDjSettings.curve);
+  if (soDjDecks[0].nodes) soDjDecks[0].nodes.cross.gain.value = ga;
+  if (soDjDecks[1].nodes) soDjDecks[1].nodes.cross.gain.value = gb;
+  if (soDjNodes) soDjNodes.master.gain.value = soDjSettings.master;
+}
+/* ---- loading ---- */
+function soDjPeaks(buffer, bins) {
+  const ch = buffer.getChannelData(0), peaks = new Float32Array(bins);
+  const per = Math.max(1, Math.floor(ch.length / bins));
+  for (let i = 0; i < bins; i++) {
+    let m = 0;
+    for (let j = 0; j < per; j += 16) m = Math.max(m, Math.abs(ch[i * per + j] || 0));
+    peaks[i] = m;
+  }
+  return peaks;
+}
+function soDjReverse(buffer) {
+  const rev = audioCtx.createBuffer(buffer.numberOfChannels, buffer.length, buffer.sampleRate);
+  for (let c = 0; c < buffer.numberOfChannels; c++) {
+    const src = buffer.getChannelData(c), dst = rev.getChannelData(c);
+    for (let i = 0; i < src.length; i++) dst[i] = src[src.length - 1 - i];
+  }
+  return rev;
+}
+/* Rough BPM: onset-envelope autocorrelation, 60–180. Estimate only —
+   tap/set overrides. Returns 0 when nothing convincing is found. */
+function soDjDetectBpm(buffer) {
+  const ch = buffer.getChannelData(0), sr = buffer.sampleRate;
+  const hop = Math.floor(sr / 100), frames = Math.min(6000, Math.floor(ch.length / hop));
+  if (frames < 400) return 0;
+  const env = new Float32Array(frames);
+  let prev = 0;
+  for (let i = 0; i < frames; i++) {
+    let e = 0;
+    for (let j = 0; j < hop; j += 8) { const v = ch[i * hop + j] || 0; e += v * v; }
+    env[i] = Math.max(0, e - prev); prev = e;
+  }
+  let best = 0, bestLag = 0;
+  for (let lag = 33; lag <= 100; lag++) { // 180..60 BPM at 100 fps
+    let s = 0;
+    for (let i = lag; i < frames; i++) s += env[i] * env[i - lag];
+    if (s > best) { best = s; bestLag = lag; }
+  }
+  if (!bestLag || best <= 0) return 0;
+  let bpm = 6000 / bestLag;
+  while (bpm < 90) bpm *= 2;
+  while (bpm > 180) bpm /= 2;
+  return Math.round(bpm * 10) / 10;
+}
+async function soDjLoadBuffer(d, buffer, name) {
+  await soDjEnsureAudio();
+  d.buffer = buffer;
+  d.revBuffer = soDjReverse(buffer);
+  d.name = name || 'Audio';
+  d.peaks = soDjPeaks(buffer, 720);
+  d.pos = 0; d.cue = 0; d.playing = false; d.roll = null;
+  d.bpm = d.bpmManual || soDjDetectBpm(buffer);
+  soDjRefreshDeck(d);
+  soDjDrawWave(d);
+}
+async function soDjLoadFile(d, file) {
+  await soDjEnsureAudio();
+  try {
+    const buf = await audioCtx.decodeAudioData(await file.arrayBuffer());
+    await soDjLoadBuffer(d, buf, file.name);
+    toast('Deck ' + d.id + ': ' + file.name);
+  } catch (e) { toast('Could not decode ' + file.name); }
+}
+async function soDjCaptureLoop(d) {
+  await soDjEnsureAudio();
+  if (!isPlaying) { toast('Press play first, then capture'); return; }
+  const barDur = 240 / bpm;
+  const dest = audioCtx.createMediaStreamDestination();
+  masterCompressor.connect(dest);
+  const rec = new MediaRecorder(dest.stream), chunks = [];
+  rec.ondataavailable = e => chunks.push(e.data);
+  rec.onstop = async () => {
+    try { masterCompressor.disconnect(dest); } catch (e) {}
+    try {
+      const raw = await audioCtx.decodeAudioData(await new Blob(chunks).arrayBuffer());
+      const len = Math.min(raw.length, Math.floor(barDur * raw.sampleRate));
+      const buf = audioCtx.createBuffer(raw.numberOfChannels, len, raw.sampleRate);
+      for (let c = 0; c < raw.numberOfChannels; c++) buf.copyToChannel(raw.getChannelData(c).subarray(0, len), c);
+      await soDjLoadBuffer(d, buf, 'Project loop ' + Math.round(bpm) + ' BPM');
+      d.bpm = bpm; soDjRefreshDeck(d);
+      toast('Deck ' + d.id + ': project loop captured');
+    } catch (e) { toast('Capture failed'); }
+  };
+  rec.start();
+  setTimeout(() => { if (rec.state !== 'inactive') rec.stop(); }, barDur * 1000);
+  toast('Capturing 1 bar…');
+}
+/* ---- granular playback / scratch engine ---- */
+const SO_DJ_GRAIN = 0.05, SO_DJ_HOP = 0.016;
+function soDjRate(d) {
+  if (d.scratching) return d.scratchRate;
+  if (d.spin) {
+    const t = (performance.now() - d.spin.t0) / 1000;
+    if (t < 1.1) return d.tempo + d.spin.v * Math.exp(-t * 3.2);
+    d.spin = null;
+  }
+  if (d.brake) {
+    const t = (performance.now() - d.brake.t0) / 1000;
+    if (t >= 0.85) { d.brake = null; d.playing = false; soDjRefreshDeck(d); return 0; }
+    return d.tempo * Math.pow(1 - t / 0.85, 1.6);
+  }
+  return d.playing ? d.tempo : 0;
+}
+function soDjGrain(d, when, rate) {
+  const dur = d.buffer.duration;
+  const src = audioCtx.createBufferSource();
+  const g = audioCtx.createGain();
+  const mag = soClamp(Math.abs(rate), 0.02, 4.5);
+  src.playbackRate.value = mag;
+  let offset;
+  if (rate >= 0) { src.buffer = d.buffer; offset = soClamp(d.pos, 0, Math.max(0, dur - 0.01)); }
+  else { src.buffer = d.revBuffer; offset = soClamp(dur - d.pos, 0, Math.max(0, dur - 0.01)); }
+  const gd = SO_DJ_GRAIN;
+  g.gain.setValueAtTime(0, when);
+  g.gain.linearRampToValueAtTime(0.62, when + gd / 2);
+  g.gain.linearRampToValueAtTime(0, when + gd);
+  src.connect(g); g.connect(d.nodes.input);
+  try { src.start(when, offset); src.stop(when + gd + 0.03); } catch (e) {}
+}
+function soDjTick() {
+  if (!audioCtx) return;
+  let active = false;
+  for (const d of soDjDecks) {
+    if (!d.buffer || !d.nodes) continue;
+    const rate = soDjRate(d);
+    if (!d.playing && !d.scratching && !d.brake && !d.spin) continue;
+    active = true;
+    if (!d.nextGrain || d.nextGrain < audioCtx.currentTime) d.nextGrain = audioCtx.currentTime + 0.02;
+    while (d.nextGrain < audioCtx.currentTime + 0.085) {
+      if (Math.abs(rate) >= 0.02) soDjGrain(d, d.nextGrain, rate);
+      if (!d.scratching) {
+        d.pos += rate * SO_DJ_HOP;
+        if (d.roll) {
+          const end = d.roll.start + d.roll.len;
+          if (d.pos >= end) d.pos = d.roll.start + (d.pos - end);
+          if (d.pos < d.roll.start) d.pos = end - (d.roll.start - d.pos);
+        } else if (d.pos >= d.buffer.duration) {
+          if (d.loop) d.pos = d.pos - d.buffer.duration;
+          else { d.pos = d.buffer.duration; d.playing = false; soDjRefreshDeck(d); }
+        }
+        if (d.pos < 0) d.pos = 0;
+      }
+      d.nextGrain += SO_DJ_HOP;
+    }
+  }
+  if (!active && soDjTimer) { clearInterval(soDjTimer); soDjTimer = null; }
+}
+function soDjKick() {
+  if (!soDjTimer) soDjTimer = setInterval(soDjTick, 25);
+  soDjTick();
+}
+/* ---- transport actions ---- */
+async function soDjPlayToggle(d) {
+  await soDjEnsureAudio();
+  if (!d.buffer) { toast('Load audio on Deck ' + d.id); return; }
+  if (d.pos >= d.buffer.duration - 0.02) d.pos = d.cue;
+  d.playing = !d.playing;
+  d.brake = null; d.spin = null;
+  soDjKick(); soDjRefreshDeck(d);
+}
+function soDjCue(d) {
+  if (!d.buffer) return;
+  if (d.playing) { d.pos = d.cue; }
+  else { d.cue = d.pos; }
+  soDjDrawWave(d); soDjRefreshDeck(d);
+}
+function soDjSync(d) {
+  const other = soDjDecks.find(x => x !== d);
+  const target = other && other.bpm ? other.bpm * other.tempo : bpm;
+  if (!d.bpm) { toast('No BPM on Deck ' + d.id + ' — tap it in'); return; }
+  d.tempo = soClamp(target / d.bpm, 0.5, 1.5);
+  soDjRefreshDeck(d); soDjPersist();
+  toast('Deck ' + d.id + ' synced to ' + Math.round(target) + ' BPM');
+}
+function soDjTap(d) {
+  const now = performance.now();
+  d.tapTimes = d.tapTimes.filter(t => now - t < 2500);
+  d.tapTimes.push(now);
+  if (d.tapTimes.length >= 3) {
+    const iv = (d.tapTimes[d.tapTimes.length - 1] - d.tapTimes[0]) / (d.tapTimes.length - 1);
+    d.bpmManual = Math.round(60000 / iv * 10) / 10;
+    d.bpm = d.bpmManual;
+    soDjRefreshDeck(d); soDjPersist();
+  }
+}
+function soDjRoll(d, beats, on) {
+  if (!d.buffer) return;
+  if (on) {
+    const beat = 60 / (d.bpm ? d.bpm * d.tempo : bpm);
+    d.roll = { start: d.pos, len: Math.max(0.03, beat * beats) };
+    if (!d.playing) { d.playing = true; }
+    soDjKick();
+  } else d.roll = null;
+  soDjRefreshDeck(d);
+}
+/* ---- mix recording ---- */
+async function soDjRecordToggle(btn) {
+  await soDjEnsureAudio();
+  if (soDjRecorder && soDjRecorder.state !== 'inactive') { soDjRecorder.stop(); return; }
+  const dest = audioCtx.createMediaStreamDestination();
+  soDjNodes.master.connect(dest);
+  const chunks = [];
+  soDjRecorder = new MediaRecorder(dest.stream);
+  soDjRecorder.ondataavailable = e => chunks.push(e.data);
+  soDjRecorder.onstop = async () => {
+    try { soDjNodes.master.disconnect(dest); } catch (e) {}
+    btn.textContent = 'Record mix';
+    btn.classList.remove('bg-rose-600/50', 'border-rose-500', 'text-rose-200');
+    const blob = new Blob(chunks, { type: 'audio/webm;codecs=opus' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'Sounding_Out_DJ_Mix_' + Math.floor(Date.now() / 1000) + '.webm';
+    a.click();
+    try {
+      const buf = await audioCtx.decodeAudioData(await blob.arrayBuffer());
+      soSamples.push({ id: soUid(), name: 'DJ mix ' + new Date().toLocaleTimeString(), dur: buf.duration, kind: null, target: null, offset: 0, length: buf.duration, gain: 1, rootNote: 60, buffer: buf });
+      renderSampleList();
+      toast('Mix saved — download + Samples');
+    } catch (e) { toast('Mix downloaded'); }
+  };
+  soDjRecorder.start();
+  btn.textContent = 'Stop mix';
+  btn.classList.add('bg-rose-600/50', 'border-rose-500', 'text-rose-200');
+  toast('Recording DJ mix…');
+}
+/* ---- UI ---- */
+const SO_DJ_SVG = {
+  play: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l13-7.5z"/></svg>',
+  pause: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4.5" width="4" height="15" rx="1"/><rect x="14" y="4.5" width="4" height="15" rx="1"/></svg>',
+  cue: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 21V4"/><path d="M5 4h12l-2.5 4L17 12H5" fill="currentColor" stroke="none"/></svg>',
+};
+function soDjSlider(label, min, max, step, val, cls) {
+  return '<label class="flex items-center gap-1.5 text-[11px] text-zinc-400 min-w-0"><span class="w-9 shrink-0">' + label + '</span>' +
+    '<input type="range" class="knob flex-1 min-w-0 ' + cls + '" min="' + min + '" max="' + max + '" step="' + step + '" value="' + val + '"></label>';
+}
+function soDjDeckHtml(d) {
+  const accent = d.id === 'A' ? 'text-cyan-300' : 'text-rose-300';
+  return '<div class="p-3 sm:p-4 rounded-2xl bg-zinc-950/70 border border-zinc-900 space-y-2.5" data-dj-deck="' + d.id + '">' +
+    '<div class="flex items-center gap-2 min-w-0"><span class="font-bold ' + accent + '">Deck ' + d.id + '</span>' +
+      '<span class="dj-name text-xs text-zinc-400 truncate flex-1">No audio</span>' +
+      '<span class="dj-bpm mono text-xs text-zinc-300 shrink-0">– BPM</span>' +
+      '<span class="dj-time mono text-xs text-zinc-500 shrink-0">0:00</span></div>' +
+    '<canvas class="dj-wave w-full rounded-xl border border-zinc-900 bg-zinc-900/40" height="72" style="touch-action:none;cursor:ew-resize"></canvas>' +
+    '<div class="flex items-center gap-2.5">' +
+      '<div class="dj-platter relative shrink-0 rounded-full border border-zinc-800" style="width:92px;height:92px;touch-action:none;cursor:grab;background:radial-gradient(circle,#27272a 0 18%,#18181b 19% 62%,#09090b 63% 100%)">' +
+        '<div class="dj-platter-dot absolute rounded-full ' + (d.id === 'A' ? 'bg-cyan-300' : 'bg-rose-300') + '" style="width:10px;height:10px;left:50%;top:7px;transform:translateX(-50%)"></div>' +
+        '<div class="absolute rounded-full bg-zinc-700" style="width:14px;height:14px;left:50%;top:50%;transform:translate(-50%,-50%)"></div></div>' +
+      '<div class="flex-1 min-w-0 space-y-2">' +
+        '<div class="flex flex-wrap gap-1.5">' +
+          '<button class="dj-play h-9 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs flex items-center gap-1.5">' + SO_DJ_SVG.play + '<span>Play</span></button>' +
+          '<button class="dj-cue h-9 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs flex items-center gap-1">' + SO_DJ_SVG.cue + 'Cue</button>' +
+          '<button class="dj-sync h-9 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Sync</button>' +
+          '<button class="dj-tap h-9 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Tap</button>' +
+          '<button class="dj-loop h-9 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs" aria-pressed="false">Loop</button>' +
+        '</div>' +
+        soDjSlider('Tempo', -50, 50, 0.1, (d.tempo - 1) * 100, 'dj-tempo') +
+        '<div class="flex items-center gap-1.5 text-[11px] text-zinc-400"><span class="w-9 shrink-0">BPM</span>' +
+          '<input type="number" class="dj-bpm-in h-7 w-20 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs mono" min="40" max="240" step="0.1" value="' + (d.bpmManual || '') + '">' +
+          '<span class="dj-tempo-val mono text-zinc-500">+0.0%</span></div>' +
+      '</div></div>' +
+    '<div class="flex flex-wrap items-center gap-1.5">' +
+      '<button class="dj-file-btn h-8 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Load file</button>' +
+      '<input type="file" accept="audio/*" class="dj-file hidden">' +
+      '<select class="dj-sample h-8 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs max-w-[150px]"><option value="">Sample…</option></select>' +
+      '<button class="dj-sample-load h-8 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Load</button>' +
+      '<button class="dj-capture h-8 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Capture loop</button>' +
+    '</div>' +
+    '<div class="grid grid-cols-2 gap-x-3 gap-y-1.5">' +
+      soDjSlider('Gain', 0, 150, 1, d.gain * 100, 'dj-gain') +
+      soDjSlider('Fader', 0, 100, 1, d.fader * 100, 'dj-fader') +
+      soDjSlider('Low', -24, 12, 0.5, d.eq.low, 'dj-eq-low') +
+      soDjSlider('Mid', -24, 12, 0.5, d.eq.mid, 'dj-eq-mid') +
+      soDjSlider('High', -24, 12, 0.5, d.eq.high, 'dj-eq-high') +
+      soDjSlider('Filter', -100, 100, 1, d.filter * 100, 'dj-filter') +
+    '</div>' +
+    '<div class="flex flex-wrap gap-1.5">' +
+      SO_DJ_FX.map(([k, label]) => '<button data-dj-fx="' + k + '" aria-pressed="' + !!d.fx[k] + '" class="dj-fx h-8 px-2.5 rounded-lg border text-xs ' + (d.fx[k] ? 'bg-emerald-900/60 border-emerald-700 text-emerald-200' : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-800') + '">' + label + '</button>').join('') +
+      '<span class="w-px h-6 bg-zinc-800 mx-0.5 self-center"></span>' +
+      '<button class="dj-brake h-8 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Brake</button>' +
+      '<button class="dj-spin h-8 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Spinback</button>' +
+    '</div>' +
+    '<div class="flex flex-wrap items-center gap-1.5"><span class="text-[11px] text-zinc-500 w-9">Roll</span>' +
+      [0.25, 0.5, 1].map(b => '<button data-dj-roll="' + b + '" class="dj-roll h-8 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs" style="touch-action:none">' + (b === 1 ? '1' : b === 0.5 ? '1/2' : '1/4') + '</button>').join('') +
+    '</div>' +
+  '</div>';
+}
+function soDjFmtTime(s) {
+  s = Math.max(0, s || 0);
+  return Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0');
+}
+function soDjRefreshDeck(d) {
+  const e = d.els;
+  if (!e.name) return;
+  e.name.textContent = d.name || 'No audio';
+  const eff = d.bpm ? d.bpm * d.tempo : 0;
+  e.bpm.textContent = d.bpm ? eff.toFixed(1) + ' BPM' : '– BPM';
+  e.time.textContent = soDjFmtTime(d.pos) + (d.buffer ? ' / ' + soDjFmtTime(d.buffer.duration) : '');
+  e.play.innerHTML = (d.playing ? SO_DJ_SVG.pause : SO_DJ_SVG.play) + '<span>' + (d.playing ? 'Pause' : 'Play') + '</span>';
+  e.tempo.value = (d.tempo - 1) * 100;
+  e.tempoVal.textContent = ((d.tempo - 1) * 100 >= 0 ? '+' : '') + ((d.tempo - 1) * 100).toFixed(1) + '%';
+  e.loop.setAttribute('aria-pressed', String(d.loop));
+  e.loop.className = 'dj-loop h-9 px-2.5 rounded-lg border text-xs ' + (d.loop ? 'bg-emerald-900/60 border-emerald-700 text-emerald-200' : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-800');
+  if (document.activeElement !== e.bpmIn) e.bpmIn.value = d.bpmManual || (d.bpm ? Math.round(d.bpm * 10) / 10 : '');
+}
+function soDjDrawWave(d) {
+  const cv = d.els.wave;
+  if (!cv) return;
+  const w = cv.clientWidth || 600;
+  if (cv.width !== w * 2) cv.width = w * 2;
+  cv.height = 144;
+  const x = cv.getContext('2d');
+  x.clearRect(0, 0, cv.width, cv.height);
+  const mid = cv.height / 2;
+  if (!d.peaks) {
+    x.strokeStyle = '#3f3f46'; x.beginPath(); x.moveTo(0, mid); x.lineTo(cv.width, mid); x.stroke();
+    return;
+  }
+  const bins = d.peaks.length, bw = cv.width / bins;
+  const played = d.buffer ? d.pos / d.buffer.duration : 0;
+  for (let i = 0; i < bins; i++) {
+    const h = Math.max(2, d.peaks[i] * (cv.height - 12));
+    x.fillStyle = i / bins <= played ? (d.id === 'A' ? '#22d3ee' : '#fb7185') : '#52525b';
+    x.fillRect(i * bw, mid - h / 2, Math.max(1, bw - 0.5), h);
+  }
+  if (d.buffer) {
+    x.fillStyle = '#fbbf24';
+    x.fillRect(d.cue / d.buffer.duration * cv.width - 1, 0, 2, cv.height);
+    x.fillStyle = '#fafafa';
+    x.fillRect(played * cv.width - 1, 0, 2, cv.height);
+  }
+}
+function soDjRefreshSamples() {
+  for (const d of soDjDecks) {
+    if (!d.els.sample) continue;
+    const cur = d.els.sample.value;
+    d.els.sample.innerHTML = '<option value="">Sample…</option>' +
+      soSamples.filter(s => s.buffer).map(s => '<option value="' + s.id + '">' + soEsc(s.name) + '</option>').join('');
+    d.els.sample.value = cur;
+  }
+}
+function soDjScratchWire(d, el, toDeltaSec) {
+  let last = null, lastT = 0;
+  el.addEventListener('pointerdown', async e => {
+    if (!d.buffer) return;
+    await soDjEnsureAudio();
+    el.setPointerCapture(e.pointerId);
+    d.scratching = true;
+    d.wasPlaying = d.playing;
+    d.scratchRate = 0;
+    last = e; lastT = performance.now();
+    soDjKick();
+  });
+  el.addEventListener('pointermove', e => {
+    if (!d.scratching || !last) return;
+    const now = performance.now();
+    const dSec = toDeltaSec(last, e, el);
+    const dt = Math.max(1, now - lastT) / 1000;
+    d.pos = soClamp(d.pos + dSec, 0, d.buffer.duration);
+    const inst = dSec / dt;
+    d.scratchRate = soClamp(d.scratchRate * 0.55 + inst * 0.45, -6, 6);
+    last = e; lastT = now;
+    soDjDrawWave(d);
+  });
+  const end = () => {
+    if (!d.scratching) return;
+    d.scratching = false;
+    d.scratchRate = 0;
+    d.playing = d.wasPlaying;
+    soDjKick(); soDjRefreshDeck(d);
+  };
+  el.addEventListener('pointerup', end);
+  el.addEventListener('pointercancel', end);
+}
+function soDjWireDeck(d, card) {
+  const q = sel => card.querySelector(sel);
+  d.els = {
+    name: q('.dj-name'), bpm: q('.dj-bpm'), time: q('.dj-time'), wave: q('.dj-wave'),
+    platter: q('.dj-platter'), dot: q('.dj-platter-dot'), play: q('.dj-play'),
+    tempo: q('.dj-tempo'), tempoVal: q('.dj-tempo-val'), bpmIn: q('.dj-bpm-in'),
+    loop: q('.dj-loop'), sample: q('.dj-sample'),
+  };
+  q('.dj-play').onclick = () => soDjPlayToggle(d);
+  q('.dj-cue').onclick = () => soDjCue(d);
+  q('.dj-sync').onclick = () => soDjSync(d);
+  q('.dj-tap').onclick = () => soDjTap(d);
+  d.els.loop.onclick = () => { d.loop = !d.loop; soDjRefreshDeck(d); };
+  d.els.tempo.oninput = e => { d.tempo = 1 + (+e.target.value) / 100; soDjRefreshDeck(d); soDjPersist(); };
+  d.els.bpmIn.onchange = e => {
+    const v = parseFloat(e.target.value);
+    d.bpmManual = v > 0 ? v : 0;
+    d.bpm = d.bpmManual || (d.buffer ? soDjDetectBpm(d.buffer) : 0);
+    soDjRefreshDeck(d); soDjPersist();
+  };
+  q('.dj-file-btn').onclick = () => q('.dj-file').click();
+  q('.dj-file').onchange = e => { if (e.target.files[0]) soDjLoadFile(d, e.target.files[0]); e.target.value = ''; };
+  q('.dj-sample-load').onclick = async () => {
+    const s = soSamples.find(x => x.id === d.els.sample.value);
+    if (!s || !s.buffer) { toast('Pick a sample first'); return; }
+    await soDjLoadBuffer(d, s.buffer, s.name);
+  };
+  q('.dj-capture').onclick = () => soDjCaptureLoop(d);
+  const bind = (sel, fn) => { q(sel).oninput = e => { fn(+e.target.value); soDjApplyDeck(d); soDjPersist(); }; };
+  bind('.dj-gain', v => d.gain = v / 100);
+  bind('.dj-fader', v => d.fader = v / 100);
+  bind('.dj-eq-low', v => d.eq.low = v);
+  bind('.dj-eq-mid', v => d.eq.mid = v);
+  bind('.dj-eq-high', v => d.eq.high = v);
+  bind('.dj-filter', v => d.filter = v / 100);
+  card.querySelectorAll('[data-dj-fx]').forEach(btn => {
+    btn.onclick = async () => {
+      await soDjEnsureAudio();
+      const k = btn.dataset.djFx;
+      d.fx[k] = !d.fx[k];
+      btn.setAttribute('aria-pressed', String(d.fx[k]));
+      btn.className = 'dj-fx h-8 px-2.5 rounded-lg border text-xs ' + (d.fx[k] ? 'bg-emerald-900/60 border-emerald-700 text-emerald-200' : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-800');
+      soDjApplyDeck(d); soDjPersist();
+    };
+  });
+  q('.dj-brake').onclick = async () => {
+    await soDjEnsureAudio();
+    if (d.playing) { d.brake = { t0: performance.now() }; soDjKick(); }
+  };
+  q('.dj-spin').onclick = async () => {
+    await soDjEnsureAudio();
+    if (!d.buffer) return;
+    d.spin = { t0: performance.now(), v: -7 };
+    if (!d.playing) d.playing = true;
+    soDjKick(); soDjRefreshDeck(d);
+  };
+  card.querySelectorAll('[data-dj-roll]').forEach(btn => {
+    const beats = parseFloat(btn.dataset.djRoll);
+    btn.addEventListener('pointerdown', async e => {
+      e.preventDefault();
+      await soDjEnsureAudio();
+      soDjRoll(d, beats, true);
+      btn.classList.add('bg-amber-900/60', 'border-amber-700', 'text-amber-200');
+    });
+    const off = () => { soDjRoll(d, beats, false); btn.classList.remove('bg-amber-900/60', 'border-amber-700', 'text-amber-200'); };
+    btn.addEventListener('pointerup', off);
+    btn.addEventListener('pointerleave', off);
+    btn.addEventListener('pointercancel', off);
+  });
+  /* platter: angle delta -> seconds (1.8 s per revolution, 33 rpm) */
+  soDjScratchWire(d, d.els.platter, (last, e, el) => {
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width / 2, cy = r.top + r.height / 2;
+    let da = Math.atan2(e.clientY - cy, e.clientX - cx) - Math.atan2(last.clientY - cy, last.clientX - cx);
+    if (da > Math.PI) da -= Math.PI * 2;
+    if (da < -Math.PI) da += Math.PI * 2;
+    return da / (Math.PI * 2) * 1.8;
+  });
+  /* waveform: horizontal drag -> seconds */
+  soDjScratchWire(d, d.els.wave, (last, e, el) => {
+    return (e.clientX - last.clientX) / Math.max(1, el.clientWidth) * d.buffer.duration;
+  });
+  soDjRefreshDeck(d);
+  soDjDrawWave(d);
+}
+function soDjAnimate() {
+  if (soActiveTab !== 'dj') { soDjRaf = null; return; }
+  for (const d of soDjDecks) {
+    if (d.playing || d.scratching) {
+      soDjDrawWave(d);
+      d.els.time.textContent = soDjFmtTime(d.pos) + (d.buffer ? ' / ' + soDjFmtTime(d.buffer.duration) : '');
+      if (d.els.platter) d.els.platter.style.transform = 'rotate(' + (d.pos / 1.8 * 360 % 360) + 'deg)';
+    }
+  }
+  soDjRaf = requestAnimationFrame(soDjAnimate);
+}
+function soBuildDj() {
+  if ($('#tab-dj')) return;
+  const jamBtn = document.querySelector('[data-tab="jam"]');
+  const btn = document.createElement('button');
+  btn.dataset.tab = 'dj';
+  btn.className = 'tab-btn px-3 h-7 rounded-lg text-[13px] font-medium text-zinc-400 hover:text-zinc-200';
+  btn.textContent = 'DJ';
+  if (jamBtn) jamBtn.parentNode.insertBefore(btn, jamBtn);
+  const section = document.createElement('section');
+  section.id = 'tab-dj';
+  section.className = 'tab-panel absolute inset-0 overflow-auto hidden';
+  section.innerHTML =
+    '<div class="p-3 sm:p-4 max-w-[1200px] mx-auto space-y-3">' +
+      '<div class="grid lg:grid-cols-2 gap-3">' + soDjDecks.map(soDjDeckHtml).join('') + '</div>' +
+      '<div class="p-3 sm:p-4 rounded-2xl bg-zinc-950/70 border border-zinc-900">' +
+        '<div class="flex items-center gap-3">' +
+          '<span class="font-bold text-cyan-300">A</span>' +
+          '<input id="soDjCross" type="range" class="knob flex-1 min-w-0" min="-100" max="100" step="1" value="' + Math.round(soDjSettings.cross * 100) + '">' +
+          '<span class="font-bold text-rose-300">B</span>' +
+        '</div>' +
+        '<div class="flex flex-wrap items-center gap-2 mt-2.5">' +
+          '<select id="soDjCurve" class="h-8 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
+            '<option value="smooth"' + (soDjSettings.curve === 'smooth' ? ' selected' : '') + '>Smooth curve</option>' +
+            '<option value="sharp"' + (soDjSettings.curve === 'sharp' ? ' selected' : '') + '>Sharp curve</option></select>' +
+          '<label class="flex items-center gap-1.5 text-[11px] text-zinc-400 flex-1 min-w-[140px]"><span class="w-11 shrink-0">Master</span>' +
+            '<input id="soDjMaster" type="range" class="knob flex-1 min-w-0" min="0" max="120" step="1" value="' + Math.round(soDjSettings.master * 100) + '"></label>' +
+          '<button id="soDjRecord" class="h-8 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Record mix</button>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+  const main = document.querySelector('main') || document.body;
+  main.appendChild(section);
+  section.querySelectorAll('[data-dj-deck]').forEach(card => {
+    soDjWireDeck(soDjDecks.find(d => d.id === card.dataset.djDeck), card);
+  });
+  section.querySelector('#soDjCross').oninput = e => {
+    soDjSettings.cross = (+e.target.value) / 100;
+    soDjApplyCross(); soDjPersist();
+  };
+  section.querySelector('#soDjCurve').onchange = e => {
+    soDjSettings.curve = e.target.value;
+    soDjApplyCross(); soDjPersist();
+  };
+  section.querySelector('#soDjMaster').oninput = e => {
+    soDjSettings.master = (+e.target.value) / 100;
+    soDjApplyCross(); soDjPersist();
+  };
+  section.querySelector('#soDjRecord').onclick = e => soDjRecordToggle(e.currentTarget);
+  btn.onclick = () => {
+    $$('.tab-btn').forEach(x => x.classList.remove('active', 'bg-zinc-800', 'text-white'));
+    btn.classList.add('active', 'bg-zinc-800', 'text-white');
+    $$('.tab-panel').forEach(p => p.classList.add('hidden'));
+    section.classList.remove('hidden');
+    soActiveTab = 'dj';
+    soDjRefreshSamples();
+    soDjDecks.forEach(d => { soDjRefreshDeck(d); soDjDrawWave(d); });
+    if (!soDjRaf) soDjAnimate();
+    soRefreshToolbar();
+  };
+}
+SO.dj = {
+  decks: () => soDjDecks.map(d => ({
+    id: d.id, name: d.name, pos: d.pos, cue: d.cue, playing: d.playing,
+    tempo: d.tempo, bpm: d.bpm, scratching: d.scratching, scratchRate: d.scratchRate,
+    rate: soDjRate(d), roll: d.roll, fx: Object.assign({}, d.fx),
+    duration: d.buffer ? d.buffer.duration : 0,
+  })),
+  loadBuffer: (id, buffer, name) => soDjLoadBuffer(soDjDecks.find(d => d.id === id), buffer, name),
+  play: id => soDjPlayToggle(soDjDecks.find(d => d.id === id)),
+  sync: id => soDjSync(soDjDecks.find(d => d.id === id)),
+  roll: (id, beats, on) => soDjRoll(soDjDecks.find(d => d.id === id), beats, on),
+  setCross: (x, curve) => {
+    soDjSettings.cross = x;
+    if (curve) soDjSettings.curve = curve;
+    const el = $('#soDjCross'); if (el) el.value = Math.round(x * 100);
+    soDjApplyCross();
+  },
+  crossGains: soDjCrossGains,
+  buildFx: soDjBuildFx,
+  detectBpm: soDjDetectBpm,
+  rms: id => {
+    const d = soDjDecks.find(x => x.id === id);
+    if (!d.nodes) return 0;
+    const buf = new Float32Array(d.nodes.analyser.fftSize);
+    d.nodes.analyser.getFloatTimeDomainData(buf);
+    let s = 0; for (const v of buf) s += v * v;
+    return Math.sqrt(s / buf.length);
+  },
+  ensureAudio: soDjEnsureAudio,
+};
 /* ================= Init ================= */
 soBuildSamplePanel();
 soBuildPianoControls();
@@ -4716,6 +5415,7 @@ soBuildStayInKey();
 soBuildAutoTune();
 soBuildAmbient();
 soBuildFretboard();
+soBuildDj();
 soBuildLittleHands();
 soBuildTapTempo();
 soBuildScope();
