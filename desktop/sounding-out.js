@@ -557,7 +557,7 @@ function soBuildVoicePicker() {
   trackSel.after(next); trackSel.after(sel); trackSel.after(prev);
   const audition = () => { if (audioCtx) playSynthNote(currentPianoTrack, 12, audioCtx.currentTime, 0.85, 4); };
   const step = dir => {
-    const ids = SO_VOICES.map(v => v.id);
+    const ids = (typeof soVoiceOrder === 'function') ? soVoiceOrder() : SO_VOICES.map(v => v.id);
     const i = ids.indexOf(sel.value);
     sel.value = ids[(i + dir + ids.length) % ids.length];
     sel.onchange();
@@ -7531,6 +7531,7 @@ async function soProjCapture() {
       tune: Object.assign({}, soTune), mixer,
       timeline: soTlSerialize(),
       tracks: soTtSerialize(),
+      library: { presets: JSON.parse(JSON.stringify(soLib.presets)) },
       projectClips: JSON.parse(JSON.stringify(projectClips)),
       arrangement: JSON.parse(JSON.stringify(arrangement)),
     },
@@ -7651,6 +7652,12 @@ async function soProjApply(data) {
   if (extra.tune) { Object.assign(soTune, extra.tune); try { localStorage.setItem('so-autotune', JSON.stringify(soTune)); } catch (e) {} }
   soTlLoad(extra.timeline || null);
   soTtLoad(extra.tracks || null);
+  if (extra.library && Array.isArray(extra.library.presets)) {
+    extra.library.presets.forEach(pr => {
+      if (pr && pr.id && !soLib.presets.some(x => x.id === pr.id)) soLib.presets.push(pr);
+    });
+    soLibPersist(); soVoicePickerRefresh();
+  }
   projectClips = extra.projectClips || {};
   arrangement = extra.arrangement || [];
   /* samples + voices + bend/play/boards */
@@ -10878,6 +10885,238 @@ SO.sampleEditor = { open: soSampleEditorOpen, close: soSampleEditorClose, play: 
 SO.producer = { render: soProducerRender };
 
 
+/* ================= 19. Player presets + voice order =================
+   One shared library: custom voice order (favorites pinned), player
+   presets (voice + pedalboard + bend/pan curves for a track).
+   Persists per device; presets also ride in the project file.
+   Built-ins unchanged; order never changes a project's voices. */
+let soLib = { order: [], favs: [], presets: [] };
+try {
+  const saved = JSON.parse(localStorage.getItem('so-voice-lib') || 'null');
+  if (saved) soLib = Object.assign(soLib, saved);
+} catch (e) {}
+function soLibPersist() {
+  try { localStorage.setItem('so-voice-lib', JSON.stringify(soLib)); } catch (e) {}
+}
+function soVoiceOrder() {
+  const all = SO_VOICES.map(v => v.id);
+  const favs = soLib.favs.filter(id => all.includes(id));
+  const ordered = soLib.order.filter(id => all.includes(id) && !favs.includes(id));
+  const rest = all.filter(id => !favs.includes(id) && !ordered.includes(id));
+  return [...favs, ...ordered, ...rest];
+}
+function soVoiceMove(id, dir) {
+  const order = soVoiceOrder().filter(x => !soLib.favs.includes(x));
+  const i = order.indexOf(id), j = i + dir;
+  if (i < 0 || j < 0 || j >= order.length) return false;
+  [order[i], order[j]] = [order[j], order[i]];
+  soLib.order = order;
+  soLibPersist();
+  soVoicePickerRefresh();
+  return true;
+}
+function soVoiceFav(id) {
+  const i = soLib.favs.indexOf(id);
+  if (i >= 0) soLib.favs.splice(i, 1);
+  else soLib.favs.push(id);
+  soLibPersist();
+  soVoicePickerRefresh();
+  return soLib.favs.includes(id);
+}
+function soPresetSave(name, trackId) {
+  trackId = trackId || currentPianoTrack;
+  const preset = {
+    id: 'preset' + Date.now().toString(36) + Math.floor(Math.random() * 999),
+    name: name || ('My preset ' + (soLib.presets.length + 1)),
+    voice: soTrackVoices[trackId],
+    board: JSON.parse(JSON.stringify(soBoards[trackId] || [])),
+    bend: (soBend[trackId] || []).map(p => ({ s: p.s, v: p.v })),
+    pan: (soTl.pan[trackId] || []).map(p => ({ s: p.s, v: p.v })),
+  };
+  soLib.presets.push(preset);
+  soLibPersist();
+  soVoicePickerRefresh();
+  return preset;
+}
+function soPresetApply(presetId, trackId) {
+  const preset = soLib.presets.find(p => p.id === presetId);
+  if (!preset) return false;
+  trackId = trackId || currentPianoTrack;
+  if (SO_VOICE_BY_ID[preset.voice]) soSetTrackVoice(trackId, preset.voice);
+  soBoards[trackId] = JSON.parse(JSON.stringify(preset.board || []))
+    .filter(p => p && SO_PEDALS[p.type])
+    .map(p => { const d = soPedalDefaults(p.type); d.on = p.on !== false;
+      if (p.model && SO_AMP_MODELS[p.model]) d.model = p.model;
+      Object.assign(d.params, p.params || {}); return d; });
+  if (!soBoards[trackId].length) delete soBoards[trackId];
+  if (audioCtx) soBoardRebuild(trackId);
+  if (typeof soRenderBoard === 'function') soRenderBoard();
+  soBend[trackId] = (preset.bend || []).map(p => ({ s: p.s, v: p.v }));
+  soTl.pan[trackId] = (preset.pan || []).map(p => ({ s: p.s, v: p.v }));
+  if (typeof soBendLaneRefresh === 'function') soBendLaneRefresh();
+  if (typeof soPanLaneRefresh === 'function') soPanLaneRefresh();
+  const sel = $('#soVoice');
+  if (sel && trackId === currentPianoTrack) sel.value = preset.voice;
+  return true;
+}
+function soPresetRename(id, name) {
+  const p = soLib.presets.find(x => x.id === id);
+  if (!p || !name) return false;
+  p.name = name;
+  soLibPersist(); soVoicePickerRefresh();
+  return true;
+}
+function soPresetDuplicate(id) {
+  const p = soLib.presets.find(x => x.id === id);
+  if (!p) return null;
+  const copy = JSON.parse(JSON.stringify(p));
+  copy.id = 'preset' + Date.now().toString(36) + Math.floor(Math.random() * 999);
+  copy.name = p.name + ' copy';
+  soLib.presets.splice(soLib.presets.indexOf(p) + 1, 0, copy);
+  soLibPersist(); soVoicePickerRefresh();
+  return copy;
+}
+function soPresetDelete(id) {
+  soLib.presets = soLib.presets.filter(p => p.id !== id);
+  soLibPersist(); soVoicePickerRefresh();
+}
+function soPresetMove(id, dir) {
+  const i = soLib.presets.findIndex(p => p.id === id), j = i + dir;
+  if (i < 0 || j < 0 || j >= soLib.presets.length) return false;
+  [soLib.presets[i], soLib.presets[j]] = [soLib.presets[j], soLib.presets[i]];
+  soLibPersist(); soVoicePickerRefresh();
+  return true;
+}
+function soVoicePickerRefresh() {
+  const sel = $('#soVoice');
+  if (!sel) return;
+  const cur = sel.value;
+  const order = soVoiceOrder();
+  const favs = soLib.favs.filter(id => SO_VOICE_BY_ID[id]);
+  let html = '';
+  if (soLib.presets.length) {
+    html += '<optgroup label="My Presets">' + soLib.presets.map(p =>
+      '<option value="preset:' + p.id + '">' + soEsc(p.name) + '</option>').join('') + '</optgroup>';
+  }
+  if (favs.length) {
+    html += '<optgroup label="Favorites">' + favs.map(id =>
+      '<option value="' + id + '">' + soEsc(SO_VOICE_BY_ID[id].name) + '</option>').join('') + '</optgroup>';
+  }
+  html += SO_VOICE_CATS.map(cat => {
+    const ids = order.filter(id => SO_VOICE_BY_ID[id].cat === cat);
+    if (!ids.length) return '';
+    return '<optgroup label="' + cat + '">' + ids.map(id =>
+      '<option value="' + id + '">' + soEsc(SO_VOICE_BY_ID[id].name) + '</option>').join('') + '</optgroup>';
+  }).join('');
+  sel.innerHTML = html;
+  sel.value = SO_VOICE_BY_ID[cur] ? cur : (soTrackVoices[currentPianoTrack] || SO_TRACK_DEFAULT_VOICE[currentPianoTrack]);
+  if (typeof soLibRender === 'function') soLibRender();
+}
+/* Library panel: reorder voices, favorites, presets. Lives in the
+   piano tab under the toolbar area; opened from a Library button. */
+function soLibRender() {
+  const host = $('#soLibBody');
+  if (!host) return;
+  const order = soVoiceOrder();
+  const rowBtn = 'min-width:44px;min-height:44px;border-radius:10px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:15px';
+  host.innerHTML =
+    '<div style="font-size:12px;font-weight:700;letter-spacing:.08em;color:#71717a;text-transform:uppercase;margin:4px 0 6px">My presets</div>' +
+    (soLib.presets.length ? soLib.presets.map(p =>
+      '<div style="display:flex;align-items:center;gap:6px;padding:4px 0;border-bottom:1px solid #18181b">' +
+      '<span style="flex:1;min-width:0;font-size:14px;color:#e4e4e7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + soEsc(p.name) +
+      ' <span style="color:#71717a;font-size:12px">' + soEsc((SO_VOICE_BY_ID[p.voice] || {}).name || p.voice) + '</span></span>' +
+      '<button data-lib-apply="' + p.id + '" style="' + rowBtn + ';padding:0 10px">Apply</button>' +
+      '<button data-lib-up="' + p.id + '" aria-label="Move preset up" style="' + rowBtn + '">↑</button>' +
+      '<button data-lib-down="' + p.id + '" aria-label="Move preset down" style="' + rowBtn + '">↓</button>' +
+      '<button data-lib-dup="' + p.id + '" aria-label="Duplicate preset" style="' + rowBtn + '">⧉</button>' +
+      '<button data-lib-del="' + p.id + '" aria-label="Delete preset" style="' + rowBtn + ';color:#f87171">✕</button></div>').join('')
+      : '<div style="font-size:13px;color:#71717a;padding:4px 0">None yet. Set a voice and board, then save.</div>') +
+    '<div style="display:flex;gap:8px;margin:10px 0;flex-wrap:wrap">' +
+      '<input id="soLibPresetName" type="text" placeholder="Preset name" style="flex:1;min-width:140px;height:44px;padding:0 12px;border-radius:12px;background:#18181b;border:1px solid #27272a;color:#fff">' +
+      '<button id="soLibSavePreset" style="' + SO_TT_BTN_ON + '">Save preset</button>' +
+    '</div>' +
+    '<div style="display:flex;align-items:center;gap:8px;margin:14px 0 6px">' +
+      '<div style="flex:1;font-size:12px;font-weight:700;letter-spacing:.08em;color:#71717a;text-transform:uppercase">Sound order</div>' +
+      '<button id="soLibResetOrder" style="' + SO_TT_BTN + '">Reset order</button></div>' +
+    order.map(id => {
+      const v = SO_VOICE_BY_ID[id];
+      const fav = soLib.favs.includes(id);
+      return '<div style="display:flex;align-items:center;gap:6px;padding:3px 0;border-bottom:1px solid #121214">' +
+        '<button data-lib-fav="' + id + '" aria-pressed="' + fav + '" aria-label="Favorite ' + soEsc(v.name) + '" style="' + rowBtn + ';color:' + (fav ? '#fbbf24' : '#52525b') + '">★</button>' +
+        '<span style="flex:1;min-width:0;font-size:14px;color:#e4e4e7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + soEsc(v.name) +
+        ' <span style="color:#71717a;font-size:12px">' + v.cat + '</span></span>' +
+        '<button data-lib-vup="' + id + '" aria-label="Move up" style="' + rowBtn + '">↑</button>' +
+        '<button data-lib-vdown="' + id + '" aria-label="Move down" style="' + rowBtn + '">↓</button></div>';
+    }).join('');
+  host.querySelectorAll('[data-lib-apply]').forEach(b => b.onclick = () => {
+    soPresetApply(b.dataset.libApply);
+    toast('Preset applied');
+    if (audioCtx) playSynthNote(currentPianoTrack, 12, audioCtx.currentTime, 0.85, 4);
+  });
+  host.querySelectorAll('[data-lib-up]').forEach(b => b.onclick = () => soPresetMove(b.dataset.libUp, -1));
+  host.querySelectorAll('[data-lib-down]').forEach(b => b.onclick = () => soPresetMove(b.dataset.libDown, 1));
+  host.querySelectorAll('[data-lib-dup]').forEach(b => b.onclick = () => soPresetDuplicate(b.dataset.libDup));
+  host.querySelectorAll('[data-lib-del]').forEach(b => b.onclick = () => soPresetDelete(b.dataset.libDel));
+  host.querySelectorAll('[data-lib-fav]').forEach(b => b.onclick = () => soVoiceFav(b.dataset.libFav));
+  host.querySelectorAll('[data-lib-vup]').forEach(b => b.onclick = () => soVoiceMove(b.dataset.libVup, -1));
+  host.querySelectorAll('[data-lib-vdown]').forEach(b => b.onclick = () => soVoiceMove(b.dataset.libVdown, 1));
+  const save = host.querySelector('#soLibSavePreset');
+  if (save) save.onclick = () => {
+    const name = host.querySelector('#soLibPresetName').value.trim();
+    soPresetSave(name || undefined);
+    toast('Preset saved');
+  };
+  const reset = host.querySelector('#soLibResetOrder');
+  if (reset) reset.onclick = () => {
+    soLib.order = []; soLib.favs = [];
+    soLibPersist(); soVoicePickerRefresh();
+    toast('Order reset');
+  };
+}
+function soBuildLibrary() {
+  const sel = $('#soVoice');
+  if (!sel || $('#soLibBtn')) { soVoicePickerRefresh(); return; }
+  const btn = document.createElement('button');
+  btn.id = 'soLibBtn';
+  btn.className = 'h-7 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs text-zinc-300';
+  btn.textContent = 'Library';
+  sel.after(btn);
+  const ov = document.createElement('div');
+  ov.id = 'soLibOverlay';
+  ov.style.cssText = 'position:fixed;inset:0;z-index:95;background:rgba(0,0,0,.65);display:none;align-items:flex-end;justify-content:center';
+  ov.innerHTML =
+    '<div role="dialog" aria-label="Sound library" style="background:#09090b;border:1px solid #27272a;border-bottom:none;border-radius:20px 20px 0 0;width:100%;max-width:560px;max-height:90dvh;display:flex;flex-direction:column">' +
+      '<div style="display:flex;align-items:center;gap:8px;padding:14px 16px 8px">' +
+        '<div style="font-size:17px;font-weight:700;color:#fff;flex:1">Sound Library</div>' +
+        '<button id="soLibClose" aria-label="Close library" style="min-width:48px;min-height:48px;border-radius:12px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:18px">✕</button>' +
+      '</div>' +
+      '<div id="soLibBody" style="overflow-y:auto;padding:8px 16px 24px;-webkit-overflow-scrolling:touch"></div>' +
+    '</div>';
+  document.body.appendChild(ov);
+  btn.onclick = () => { ov.style.display = 'flex'; soLibRender(); };
+  ov.querySelector('#soLibClose').onclick = () => { ov.style.display = 'none'; };
+  ov.addEventListener('click', e => { if (e.target === ov) ov.style.display = 'none'; });
+  /* picker: preset values apply the whole preset */
+  const origOnChange = sel.onchange;
+  sel.onchange = () => {
+    if (sel.value.startsWith('preset:')) {
+      soPresetApply(sel.value.slice(7));
+      if (audioCtx) playSynthNote(currentPianoTrack, 12, audioCtx.currentTime, 0.85, 4);
+      return;
+    }
+    if (origOnChange) origOnChange();
+  };
+  soVoicePickerRefresh();
+}
+SO.library = {
+  order: soVoiceOrder, move: soVoiceMove, fav: soVoiceFav,
+  savePreset: soPresetSave, applyPreset: soPresetApply,
+  renamePreset: soPresetRename, duplicatePreset: soPresetDuplicate,
+  deletePreset: soPresetDelete, movePreset: soPresetMove,
+  state: () => soLib, refresh: soVoicePickerRefresh,
+};
+
+
 /* ================= Settings — dynamics, display, layout =================
    Kyle, Dec 26 2026: mobile-friendly dynamics (Off / 25 / 50 / 75 / 100%
    velocity, desktop too), a Settings specificity switch to the fine
@@ -11173,6 +11412,7 @@ soBuildScope();
 soBuildTimeline();
 soBuildTracks();
 soBuildBeatbox();
+soBuildLibrary();
 soBuildSettings();
 renderSampleList();
 soJamInit();
