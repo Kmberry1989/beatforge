@@ -7532,6 +7532,7 @@ async function soProjCapture() {
       timeline: soTlSerialize(),
       tracks: soTtSerialize(),
       library: { presets: JSON.parse(JSON.stringify(soLib.presets)) },
+      rig: { board: JSON.parse(JSON.stringify(soGt.board)), presets: JSON.parse(JSON.stringify(soGt.presets)) },
       projectClips: JSON.parse(JSON.stringify(projectClips)),
       arrangement: JSON.parse(JSON.stringify(arrangement)),
     },
@@ -7657,6 +7658,11 @@ async function soProjApply(data) {
       if (pr && pr.id && !soLib.presets.some(x => x.id === pr.id)) soLib.presets.push(pr);
     });
     soLibPersist(); soVoicePickerRefresh();
+  }
+  if (extra.rig) {
+    if (Array.isArray(extra.rig.board) && extra.rig.board.length) soGt.board = extra.rig.board;
+    if (Array.isArray(extra.rig.presets)) soGt.presets = extra.rig.presets;
+    soGtPersist(); if (soGtInput) soGtRebuild();
   }
   projectClips = extra.projectClips || {};
   arrangement = extra.arrangement || [];
@@ -9986,6 +9992,17 @@ onMidi = function (e) {
     (!t.channel || t.channel === ch));
   if (kind === 0xb0) { // CC
     soTtMidi.lastCc = d1;
+    if (typeof soGt !== 'undefined' && soGt.learnStomp >= 0) {
+      soGt.midiMap[d1] = soGt.learnStomp;
+      toast('CC ' + d1 + ' -> stomp ' + (soGt.learnStomp + 1));
+      soGt.learnStomp = -1;
+      soGtPersist();
+      return;
+    }
+    if (typeof soGt !== 'undefined' && soGt.midiMap[d1] != null && d2 > 63) {
+      soGtStomp(soGt.midiMap[d1]);
+      return;
+    }
     if (soTtMidi.learn) {
       const t = soTtTrack(soTtMidi.learn.trackId);
       if (t) {
@@ -11117,6 +11134,427 @@ SO.library = {
 };
 
 
+/* ================= 20. Guitarist mode =================
+   Full-screen live rig for an input track: big stomp pedalboard
+   (existing pedal engine), amp knobs, preset banks, tuner,
+   metronome, backing transport, record take, loop pedal.
+   Rig presets persist per device and ride in the project file. */
+let soGt = {
+  open: false, trackId: null, board: null, presets: [], cur: -1,
+  metro: false, quantizeLoop: true, midiMap: {}, learnStomp: -1,
+};
+try {
+  const saved = JSON.parse(localStorage.getItem('so-guitarist') || 'null');
+  if (saved) soGt = Object.assign(soGt, saved, { open: false, learnStomp: -1 });
+} catch (e) {}
+if (!soGt.board) {
+  soGt.board = [
+    Object.assign(soPedalDefaults('drive'), { on: false }),
+    Object.assign(soPedalDefaults('amp'), { model: 'tweed' }),
+    Object.assign(soPedalDefaults('chorus'), { on: false }),
+    Object.assign(soPedalDefaults('delay'), { on: false }),
+    Object.assign(soPedalDefaults('reverb'), { on: true }),
+  ];
+}
+let soGtInput = null;  // {stream, src, gain, analyser, units, out, timer, freq, level}
+let soGtLoop = null;   // {state:'idle'|'rec'|'play'|'overdub', buffer, src, chunks, capture, startedAt}
+let soGtMetroTimer = null, soGtMetroBeat = 0;
+function soGtPersist() {
+  try {
+    localStorage.setItem('so-guitarist', JSON.stringify({
+      board: soGt.board, presets: soGt.presets, cur: soGt.cur,
+      quantizeLoop: soGt.quantizeLoop, midiMap: soGt.midiMap,
+    }));
+  } catch (e) {}
+}
+function soGtAmp() { return soGt.board.find(p => p.type === 'amp'); }
+async function soGtInputStart() {
+  if (soGtInput) return true;
+  await initAudio();
+  soTtInputStop();
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false, latency: { ideal: 0.005 } },
+    });
+  } catch (e) {
+    soGtState('Input blocked. Allow microphone access, then tap Enable input.');
+    return false;
+  }
+  const src = audioCtx.createMediaStreamSource(stream);
+  const gain = audioCtx.createGain(); gain.gain.value = 1;
+  const analyser = audioCtx.createAnalyser(); analyser.fftSize = 2048;
+  src.connect(gain); gain.connect(analyser);
+  const out = audioCtx.createGain(); out.gain.value = 0.9;
+  out.connect(masterGain);
+  soGtInput = { stream, src, gain, analyser, units: [], out, freq: 0, level: 0 };
+  soGtRebuild();
+  const buf = new Float32Array(2048);
+  soGtInput.timer = setInterval(() => {
+    analyser.getFloatTimeDomainData(buf);
+    let peak = 0;
+    for (let i = 0; i < buf.length; i++) peak = Math.max(peak, Math.abs(buf[i]));
+    soGtInput.level = peak;
+    const f = soDetectPitch(buf, audioCtx.sampleRate);
+    soGtInput.freq = f || 0;
+    const el = $('#soGtTuner');
+    if (el) {
+      if (f) {
+        const midi = 69 + 12 * Math.log2(f / 440);
+        const near = Math.round(midi), cents = Math.round((midi - near) * 100);
+        el.textContent = soPlayNoteName(near) + ' ' + (cents >= 0 ? '+' : '') + cents + 'c';
+        el.style.color = Math.abs(cents) <= 5 ? '#34d399' : '#fbbf24';
+      } else { el.textContent = '-'; el.style.color = '#71717a'; }
+    }
+    const meter = $('#soGtMeterFill');
+    if (meter) meter.style.width = Math.min(100, peak * 100) + '%';
+  }, 60);
+  soGtState('');
+  soGtRender();
+  return true;
+}
+function soGtRebuild() {
+  if (!soGtInput) return;
+  soGtInput.units.forEach(u => { try { u.input.disconnect(); u.output.disconnect(); } catch (e) {} });
+  try { soGtInput.gain.disconnect(); } catch (e) {}
+  soGtInput.gain.connect(soGtInput.analyser);
+  let last = soGtInput.gain;
+  soGtInput.units = soGt.board.map(pedal => {
+    const unit = soBuildPedal(audioCtx, pedal);
+    last.connect(unit.input);
+    last = unit.output;
+    return unit;
+  });
+  last.connect(soGtInput.out);
+}
+function soGtInputStop() {
+  if (!soGtInput) return;
+  clearInterval(soGtInput.timer);
+  soGtInput.stream.getTracks().forEach(t => t.stop());
+  try { soGtInput.src.disconnect(); soGtInput.out.disconnect(); } catch (e) {}
+  soGtInput = null;
+}
+function soGtStomp(i) {
+  const pedal = soGt.board[i];
+  if (!pedal) return false;
+  pedal.on = !pedal.on;
+  if (soGtInput && soGtInput.units[i]) soGtInput.units[i].setOn(pedal.on);
+  soGtPersist();
+  soGtRender();
+  return pedal.on;
+}
+function soGtPresetSave(name) {
+  const preset = { name: name || ('Rig ' + (soGt.presets.length + 1)),
+    board: JSON.parse(JSON.stringify(soGt.board)) };
+  soGt.presets.push(preset);
+  soGt.cur = soGt.presets.length - 1;
+  soGtPersist(); soGtRender();
+  return preset;
+}
+function soGtPresetRecall(i) {
+  if (!soGt.presets.length) return false;
+  soGt.cur = ((i % soGt.presets.length) + soGt.presets.length) % soGt.presets.length;
+  soGt.board = JSON.parse(JSON.stringify(soGt.presets[soGt.cur].board))
+    .filter(p => p && SO_PEDALS[p.type])
+    .map(p => { const d = soPedalDefaults(p.type); d.on = p.on !== false;
+      if (p.model && SO_AMP_MODELS[p.model]) d.model = p.model;
+      Object.assign(d.params, p.params || {}); return d; });
+  soGtRebuild();
+  soGtPersist(); soGtRender();
+  return true;
+}
+function soGtMetroToggle() {
+  soGt.metro = !soGt.metro;
+  if (soGt.metro) {
+    soGtMetroBeat = 0;
+    const tick = () => {
+      if (!soGt.metro) return;
+      const accent = soGtMetroBeat % (timeSig || 4) === 0;
+      if (audioCtx) {
+        const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+        o.frequency.value = accent ? 1560 : 1040;
+        const t = audioCtx.currentTime;
+        g.gain.setValueAtTime(accent ? 0.25 : 0.15, t);
+        g.gain.exponentialRampToValueAtTime(0.001, t + 0.06);
+        o.connect(g); g.connect(masterGain);
+        o.start(t); o.stop(t + 0.08);
+      }
+      const el = $('#soGtMetroFlash');
+      if (el) { el.style.background = accent ? '#34d399' : '#3f3f46';
+        setTimeout(() => { el.style.background = '#18181b'; }, 90); }
+      soGtMetroBeat++;
+      soGtMetroTimer = setTimeout(tick, 60000 / bpm);
+    };
+    initAudio().then(tick);
+  } else if (soGtMetroTimer) clearTimeout(soGtMetroTimer);
+  soGtRender();
+}
+/* Loop pedal: tap record, tap again to close (quantized to bars),
+   tap for overdub, hold-ish Stop button to stop, Clear to erase. */
+async function soGtLoopTap() {
+  if (!soGtLoop) soGtLoop = { state: 'idle', buffer: null, src: null, chunks: [], capture: null };
+  const L = soGtLoop;
+  if (L.state === 'idle' || L.state === 'play') {
+    if (!await soGtInputStart()) return;
+    let capture;
+    try { capture = new AudioWorkletNode(audioCtx, 'bf-vb-capture'); }
+    catch (e) { toast('Loop unavailable'); return; }
+    L.chunks = [];
+    capture.port.onmessage = e => L.chunks.push(e.data);
+    soGtInput.out.connect(capture);
+    L.capture = capture;
+    L.state = L.buffer ? 'overdub' : 'rec';
+    L.startedAt = audioCtx.currentTime;
+    soGtRender();
+    return;
+  }
+  /* close rec/overdub */
+  const total = L.chunks.reduce((a, c) => a + c.length, 0);
+  const raw = new Float32Array(total);
+  let o = 0;
+  L.chunks.forEach(c => { raw.set(c.subarray(0, Math.min(c.length, total - o)), o); o += c.length; });
+  try { soGtInput.out.disconnect(L.capture); } catch (e) {}
+  L.capture = null;
+  const sr = audioCtx.sampleRate;
+  if (L.state === 'rec') {
+    let len = raw.length;
+    if (soGt.quantizeLoop) {
+      const barSamples = Math.floor(sr * 4 * 60 / bpm);
+      len = Math.max(barSamples, Math.round(raw.length / barSamples) * barSamples);
+    }
+    const buf = audioCtx.createBuffer(1, len, sr);
+    buf.getChannelData(0).set(raw.subarray(0, Math.min(len, raw.length)));
+    L.buffer = buf;
+  } else if (L.buffer) {
+    const d = L.buffer.getChannelData(0);
+    for (let i = 0; i < raw.length; i++) d[i % d.length] += raw[i] * 0.9;
+  }
+  L.state = 'play';
+  soGtLoopPlay();
+  soGtRender();
+}
+function soGtLoopPlay() {
+  const L = soGtLoop;
+  if (!L || !L.buffer) return;
+  soGtLoopStopSrc();
+  const src = audioCtx.createBufferSource();
+  src.buffer = L.buffer; src.loop = true;
+  const g = audioCtx.createGain(); g.gain.value = 0.9;
+  src.connect(g); g.connect(masterGain);
+  src.start();
+  L.src = src;
+}
+function soGtLoopStopSrc() {
+  if (soGtLoop && soGtLoop.src) { try { soGtLoop.src.stop(); } catch (e) {} soGtLoop.src = null; }
+}
+function soGtLoopStop() {
+  if (!soGtLoop) return;
+  soGtLoopStopSrc();
+  if (soGtLoop.capture && soGtInput) { try { soGtInput.out.disconnect(soGtLoop.capture); } catch (e) {} }
+  soGtLoop.state = 'idle';
+  soGtRender();
+}
+function soGtLoopClear() {
+  soGtLoopStop();
+  if (soGtLoop) soGtLoop.buffer = null;
+  soGtRender();
+}
+async function soGtRecordTake() {
+  let t = soTtTrack(soGt.trackId) || soTtSel();
+  if (!t || t.type === 'midi') t = soTtAdd('linein');
+  soGt.trackId = t.id;
+  if (soTtRec) { soTtRecordStop(); toast('Take saved to ' + t.name); soGtRender(); return; }
+  /* record through the rig: capture the rig output into the track */
+  if (!await soGtInputStart()) return;
+  let capture;
+  try { capture = new AudioWorkletNode(audioCtx, 'bf-vb-capture'); }
+  catch (e) { toast('Recording unavailable'); return; }
+  const chunks = [];
+  capture.port.onmessage = e => chunks.push(e.data);
+  soGtInput.out.connect(capture);
+  soGt.takeCapture = { capture, chunks, trackId: t.id };
+  soTtRec = { trackId: t.id, capture, chunks, diChunks: [], recStart: audioCtx.currentTime, startedAt: audioCtx.currentTime };
+  toast('Recording take - tap again to stop');
+  soGtRender();
+}
+function soGtState(msg) { const el = $('#soGtState'); if (el) el.textContent = msg || ''; }
+function soGtRender() {
+  const host = $('#soGtBody');
+  if (!host || !soGt.open) return;
+  const amp = soGtAmp();
+  const knob = (param, label, min, max) =>
+    '<div style="text-align:center;min-width:0">' +
+    '<div style="font-size:12px;color:#a1a1aa">' + label + '</div>' +
+    '<input data-gt-knob="' + param + '" type="range" min="' + min + '" max="' + max + '" step="0.1" value="' + (amp ? amp.params[param] : 0) +
+    '" style="width:100%;height:52px;accent-color:#f59e0b">' +
+    '<div style="font-size:13px;color:#fff;font-weight:600">' + (amp ? amp.params[param] : '-') + '</div></div>';
+  const latencyMs = audioCtx ? Math.round(((audioCtx.outputLatency || 0) + (audioCtx.baseLatency || 0)) * 1000) : 0;
+  host.innerHTML =
+    '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">' +
+      '<div style="text-align:center;min-width:96px">' +
+        '<div style="font-size:11px;color:#71717a;text-transform:uppercase;letter-spacing:.08em">Tuner</div>' +
+        '<div id="soGtTuner" style="font-size:30px;font-weight:700;color:#71717a">-</div></div>' +
+      '<div style="flex:1;min-width:120px">' +
+        '<div style="height:14px;border-radius:7px;background:#18181b;border:1px solid #27272a;overflow:hidden">' +
+        '<div id="soGtMeterFill" style="height:100%;width:0%;background:#10b981"></div></div>' +
+        '<div style="font-size:12px;color:#a1a1aa;margin-top:4px">Latency ~' + latencyMs + ' ms · headphones for mic</div></div>' +
+      '<button id="soGtEnable" style="' + (soGtInput ? SO_TT_BTN_ON : SO_TT_BTN) + '">' + (soGtInput ? 'Input on' : 'Enable input') + '</button>' +
+    '</div>' +
+    '<div id="soGtState" style="font-size:13px;color:#f59e0b;min-height:18px;margin:6px 0"></div>' +
+    '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:8px 0">' +
+      '<button id="soGtPresetPrev" aria-label="Previous rig" style="min-width:56px;min-height:56px;border-radius:14px;background:#18181b;color:#fff;border:1px solid #27272a;font-size:20px">‹</button>' +
+      '<div style="flex:1;text-align:center;font-size:17px;font-weight:700;color:#fff">' +
+        (soGt.cur >= 0 && soGt.presets[soGt.cur] ? soEsc(soGt.presets[soGt.cur].name) : 'Live rig') + '</div>' +
+      '<button id="soGtPresetNext" aria-label="Next rig" style="min-width:56px;min-height:56px;border-radius:14px;background:#18181b;color:#fff;border:1px solid #27272a;font-size:20px">›</button>' +
+      '<button id="soGtPresetSave" style="' + SO_TT_BTN + '">Save rig</button>' +
+    '</div>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">' +
+      '<select id="soGtAmpModel" style="height:52px;border-radius:12px;background:#18181b;border:1px solid #27272a;color:#fff;padding:0 10px;font-size:15px">' +
+      Object.entries(SO_AMP_MODELS).map(([id, m]) =>
+        '<option value="' + id + '"' + (amp && amp.model === id ? ' selected' : '') + '>' + m.name + '</option>').join('') +
+      '</select></div>' +
+    '<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:8px 0">' +
+      knob('gain', 'Gain', 0, 10) + knob('bass', 'Bass', -10, 10) +
+      knob('mid', 'Mid', -10, 10) + knob('treble', 'Treble', -10, 10) +
+    '</div>' +
+    '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(104px,1fr));gap:10px;margin:12px 0">' +
+      soGt.board.map((pedal, i) => {
+        const def = SO_PEDALS[pedal.type];
+        return '<button data-gt-stomp="' + i + '" aria-pressed="' + pedal.on + '" style="min-height:104px;border-radius:16px;padding:10px;' +
+          'background:' + (pedal.on ? def.color : '#18181b') + ';color:#fff;border:2px solid ' + (pedal.on ? '#fff3' : '#27272a') + ';opacity:' + (pedal.on ? 1 : 0.65) + '">' +
+          '<div style="font-size:16px;font-weight:700">' + def.name + '</div>' +
+          '<div style="font-size:12px;margin-top:4px">' + (pedal.on ? 'ON' : 'off') + ' · key ' + (i + 1) + '</div>' +
+          '<div data-gt-learn="' + i + '" style="font-size:11px;margin-top:6px;text-decoration:underline">MIDI learn</div>' +
+          '</button>';
+      }).join('') +
+    '</div>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0">' +
+      '<button id="soGtAddPedal" style="' + SO_TT_BTN + '">+ Pedal</button>' +
+      '<select id="soGtPedalType" style="height:44px;border-radius:12px;background:#18181b;border:1px solid #27272a;color:#d4d4d8;padding:0 8px">' +
+      Object.entries(SO_PEDALS).filter(([id]) => id !== 'amp').map(([id, d]) =>
+        '<option value="' + id + '">' + d.name + '</option>').join('') + '</select>' +
+      '<button id="soGtRemovePedal" style="' + SO_TT_BTN + '">Remove last</button>' +
+    '</div>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:12px 0">' +
+      '<span id="soGtMetroFlash" style="width:18px;height:18px;border-radius:50%;background:#18181b;border:1px solid #27272a;display:inline-block"></span>' +
+      '<button id="soGtMetro" aria-pressed="' + soGt.metro + '" style="' + (soGt.metro ? SO_TT_BTN_ON : SO_TT_BTN) + '">Metronome ' + bpm + '</button>' +
+      '<button id="soGtBacking" style="' + SO_TT_BTN + '">' + (isPlaying ? 'Stop backing' : 'Play backing') + '</button>' +
+      '<button id="soGtTake" style="' + (soTtRec ? SO_TT_BTN_REC : SO_TT_BTN) + '">' + (soTtRec ? 'Stop take' : 'Record take') + '</button>' +
+    '</div>' +
+    '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:12px 0;padding:12px;border-radius:14px;border:1px solid #27272a">' +
+      '<span style="font-size:14px;font-weight:700;color:#fff">Loop</span>' +
+      '<button id="soGtLoop" style="min-width:96px;min-height:56px;border-radius:14px;font-size:15px;font-weight:700;' +
+        (soGtLoop && (soGtLoop.state === 'rec' || soGtLoop.state === 'overdub')
+          ? 'background:#dc2626;color:#fff;border:1px solid #dc2626'
+          : soGtLoop && soGtLoop.state === 'play'
+            ? 'background:#059669;color:#fff;border:1px solid #059669'
+            : 'background:#18181b;color:#fff;border:1px solid #27272a') + '">' +
+        (!soGtLoop || soGtLoop.state === 'idle' ? (soGtLoop && soGtLoop.buffer ? 'Overdub' : 'Record')
+          : soGtLoop.state === 'play' ? 'Overdub' : 'Close loop') + '</button>' +
+      '<button id="soGtLoopStop" style="' + SO_TT_BTN + '">Stop</button>' +
+      '<button id="soGtLoopClear" style="' + SO_TT_BTN + '">Clear</button>' +
+      '<button id="soGtLoopQuant" aria-pressed="' + soGt.quantizeLoop + '" style="' + (soGt.quantizeLoop ? SO_TT_BTN_ON : SO_TT_BTN) + '">Quantize bars</button>' +
+      '<span style="font-size:12px;color:#a1a1aa">' + (soGtLoop && soGtLoop.buffer
+        ? 'Loop ' + soGtLoop.buffer.duration.toFixed(1) + 's' : 'No loop yet') + '</span>' +
+    '</div>';
+  const on = (id, fn) => { const el = host.querySelector(id); if (el) fn(el); };
+  on('#soGtEnable', el => el.onclick = async () => {
+    if (soGtInput) { soGtInputStop(); soGtRender(); } else await soGtInputStart();
+  });
+  on('#soGtPresetPrev', el => el.onclick = () => soGtPresetRecall(soGt.cur - 1));
+  on('#soGtPresetNext', el => el.onclick = () => soGtPresetRecall(soGt.cur + 1));
+  on('#soGtPresetSave', el => el.onclick = () => { soGtPresetSave(); toast('Rig saved'); });
+  on('#soGtAmpModel', el => el.onchange = () => {
+    if (amp) { amp.model = el.value; amp.on = true; soGtRebuild(); soGtPersist(); soGtRender(); }
+  });
+  host.querySelectorAll('[data-gt-knob]').forEach(el => el.oninput = () => {
+    if (!amp) return;
+    amp.params[el.dataset.gtKnob] = Number(el.value);
+    const i = soGt.board.indexOf(amp);
+    if (soGtInput && soGtInput.units[i]) soGtInput.units[i].apply(amp);
+    el.nextElementSibling.textContent = el.value;
+    soGtPersist();
+  });
+  host.querySelectorAll('[data-gt-stomp]').forEach(b => b.onclick = e => {
+    if (e.target.dataset.gtLearn != null) {
+      soGt.learnStomp = Number(e.target.dataset.gtLearn);
+      toast('Twist a knob or hit a pad');
+      return;
+    }
+    soGtStomp(Number(b.dataset.gtStomp));
+  });
+  on('#soGtAddPedal', el => el.onclick = () => {
+    const type = host.querySelector('#soGtPedalType').value;
+    soGt.board.push(soPedalDefaults(type));
+    soGtRebuild(); soGtPersist(); soGtRender();
+  });
+  on('#soGtRemovePedal', el => el.onclick = () => {
+    if (soGt.board.length > 1) soGt.board.pop();
+    soGtRebuild(); soGtPersist(); soGtRender();
+  });
+  on('#soGtMetro', el => el.onclick = soGtMetroToggle);
+  on('#soGtBacking', el => el.onclick = () => {
+    const pb = $('#playBtn'); if (pb) pb.click();
+    setTimeout(soGtRender, 150);
+  });
+  on('#soGtTake', el => el.onclick = soGtRecordTake);
+  on('#soGtLoop', el => el.onclick = soGtLoopTap);
+  on('#soGtLoopStop', el => el.onclick = soGtLoopStop);
+  on('#soGtLoopClear', el => el.onclick = soGtLoopClear);
+  on('#soGtLoopQuant', el => el.onclick = () => { soGt.quantizeLoop = !soGt.quantizeLoop; soGtPersist(); soGtRender(); });
+}
+function soGtOpen(trackId) {
+  soGt.open = true;
+  if (trackId) soGt.trackId = trackId;
+  let ov = $('#soGtOverlay');
+  if (!ov) {
+    ov = document.createElement('div');
+    ov.id = 'soGtOverlay';
+    ov.style.cssText = 'position:fixed;inset:0;z-index:96;background:#09090b;display:none;flex-direction:column';
+    ov.innerHTML =
+      '<div style="display:flex;align-items:center;gap:8px;padding:12px 16px;border-bottom:1px solid #18181b">' +
+        '<div style="font-size:18px;font-weight:700;color:#fff;flex:1">Guitarist</div>' +
+        '<button id="soGtClose" style="' + SO_TT_BTN + '">Done</button></div>' +
+      '<div id="soGtBody" style="flex:1;overflow-y:auto;padding:14px 16px 28px;max-width:980px;width:100%;margin:0 auto;-webkit-overflow-scrolling:touch"></div>';
+    document.body.appendChild(ov);
+    ov.querySelector('#soGtClose').onclick = soGtClose;
+    document.addEventListener('keydown', e => {
+      if (!soGt.open) return;
+      if (/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)) return;
+      if (e.key >= '1' && e.key <= '9') soGtStomp(Number(e.key) - 1);
+      if (e.key === 'ArrowRight') soGtPresetRecall(soGt.cur + 1);
+      if (e.key === 'ArrowLeft') soGtPresetRecall(soGt.cur - 1);
+      if (e.key === 'Escape') soGtClose();
+    });
+  }
+  ov.style.display = 'flex';
+  soGtRender();
+}
+function soGtClose() {
+  soGt.open = false;
+  const ov = $('#soGtOverlay');
+  if (ov) ov.style.display = 'none';
+  if (soGt.metro) soGtMetroToggle();
+}
+function soBuildGuitarist() {
+  /* Entry point lives in the Tracks detail; add a floating opener too. */
+  if ($('#soGtFab')) return;
+  const fab = document.createElement('button');
+  fab.id = 'soGtFab';
+  fab.textContent = 'Guitarist';
+  fab.style.cssText = 'position:fixed;right:12px;bottom:calc(72px + env(safe-area-inset-bottom));z-index:80;height:48px;padding:0 16px;border-radius:14px;background:#b45309;color:#fff;border:1px solid #92400e;font-size:14px;font-weight:700;box-shadow:0 4px 16px rgba(0,0,0,.5)';
+  fab.onclick = () => soGtOpen();
+  document.body.appendChild(fab);
+}
+SO.guitarist = {
+  open: soGtOpen, close: soGtClose, stomp: soGtStomp,
+  savePreset: soGtPresetSave, recall: soGtPresetRecall,
+  inputStart: soGtInputStart, loopTap: soGtLoopTap,
+  loop: () => soGtLoop, state: () => soGt, input: () => soGtInput,
+  recordTake: soGtRecordTake, metro: soGtMetroToggle,
+};
+
+
 /* ================= Settings — dynamics, display, layout =================
    Kyle, Dec 26 2026: mobile-friendly dynamics (Off / 25 / 50 / 75 / 100%
    velocity, desktop too), a Settings specificity switch to the fine
@@ -11413,6 +11851,7 @@ soBuildTimeline();
 soBuildTracks();
 soBuildBeatbox();
 soBuildLibrary();
+soBuildGuitarist();
 soBuildSettings();
 renderSampleList();
 soJamInit();
