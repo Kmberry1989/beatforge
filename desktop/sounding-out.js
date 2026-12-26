@@ -5559,6 +5559,19 @@ let soVbRec = null;        // recording session
 let soVbKeeper = null;     // {src, startTime, buffer}
 let soVbMixCache = null;   // {key, buffer}
 let soVbRenderSeq = 0;
+/* undo/redo: session-only snapshot history. Snapshots hold layer/comp/
+   chain/lyric state plus take ids; take PCM stays in the registry (and
+   is re-stored to IndexedDB on restore), so undoing a delete brings
+   the actual audio back. */
+let soVbUndoStack = [], soVbRedoStack = [], soVbPendingSnap = null;
+const soVbTakeRegistry = new Map();
+function soVbRegisterTake(t) { if (t && t.id) soVbTakeRegistry.set(t.id, t); }
+/* big waveform view state */
+let soVbWaveSel = { kind: 'keeper' };   // or {kind:'take', layerId, takeId}
+let soVbWaveView = { start: 0, dur: 1 }; // fractions of the buffer
+let soVbWaveSeek = 0;                    // seconds
+let soVbWavePlay = null;                 // {src, startCtx, startOffset, dur}
+let soVbWaveCache = null;                // {key, buf, peaks}
 
 function soVbPersist() {
   try {
@@ -5573,7 +5586,87 @@ function soVbLoopDur() { return patternLengthBars * 4 * 60 / bpm; }
 function soVbBarDur() { return 4 * 60 / bpm; }
 function soVbLayer(id) { return soVb.layers.find(l => l.id === id); }
 function soVbLead() { return soVb.layers.find(l => l.kind === 'lead') || soVb.layers[0]; }
-function soVbInvalidate() { soVbMixCache = null; soVb.layers.forEach(l => { if (l.kind !== 'rec' && l.kind !== 'lead') l._render = null; }); }
+function soVbInvalidate() { soVbMixCache = null; soVbWaveCache = null; soVb.layers.forEach(l => { if (l.kind !== 'rec' && l.kind !== 'lead') l._render = null; }); }
+
+/* ---------- undo / redo ---------- */
+function soVbSnapshot() {
+  return JSON.parse(JSON.stringify({
+    layers: soVb.layers.map(l => Object.assign({}, l,
+      { takes: undefined, _render: undefined, takeIds: l.takes.map(t => t.id) })),
+    chain: soVb.chain, lyrics: soVb.lyrics, lyricTimes: soVb.lyricTimes,
+    lyricTapNext: soVb.lyricTapNext, recLayerId: soVb.recLayerId, print: soVb.print,
+    waveSel: soVbWaveSel,
+  }));
+}
+function soVbPushHistory(label) {
+  const snap = soVbSnapshot();
+  const top = soVbUndoStack[soVbUndoStack.length - 1];
+  /* dedupe: pending-capture + explicit handler push of the same state */
+  if (!top || JSON.stringify(top.snap) !== JSON.stringify(snap)) {
+    soVbUndoStack.push({ label, snap });
+    if (soVbUndoStack.length > 50) soVbUndoStack.shift();
+  }
+  soVbRedoStack = [];
+  soVbHistoryUi();
+}
+function soVbHistoryUi() {
+  const u = $('#soVbUndo'), r = $('#soVbRedo');
+  if (u) { u.disabled = !soVbUndoStack.length; u.classList.toggle('opacity-40', !soVbUndoStack.length); }
+  if (r) { r.disabled = !soVbRedoStack.length; r.classList.toggle('opacity-40', !soVbRedoStack.length); }
+}
+function soVbApplySnapshot(snap) {
+  const beforeIds = new Set();
+  soVb.layers.forEach(l => l.takes.forEach(t => beforeIds.add(t.id)));
+  soVb.layers = snap.layers.map(l => {
+    const takeIds = l.takeIds || [];
+    const rest = Object.assign({}, l); delete rest.takeIds;
+    rest.takes = takeIds.map(id => soVbTakeRegistry.get(id)).filter(Boolean);
+    rest._render = null;
+    return rest;
+  });
+  soVb.chain = Object.assign({}, snap.chain);
+  soVb.lyrics = snap.lyrics; soVb.lyricTimes = snap.lyricTimes || [];
+  soVb.lyricTapNext = snap.lyricTapNext || 0;
+  soVb.recLayerId = snap.recLayerId; soVb.print = !!snap.print;
+  soVbWaveSel = snap.waveSel || { kind: 'keeper' };
+  /* reconcile IndexedDB with the restored take set */
+  const afterIds = new Set();
+  soVb.layers.forEach(l => l.takes.forEach(t => {
+    afterIds.add(t.id);
+    if (!beforeIds.has(t.id) && t.buffer) soVbStoreTake(t, l.id);
+  }));
+  beforeIds.forEach(id => { if (!afterIds.has(id)) soVbDeleteStoredTake(id); });
+  soVbInvalidate(); soVbPersist();
+  soVbSyncChainUi();
+  const ta = $('#soVbLyrics'); if (ta) ta.value = soVb.lyrics || '';
+  const pr = $('#soVbPrint'); if (pr) soVbPaintToggle(pr, soVb.print);
+  soVbRenderLayers(); soVbRenderLyrics(); soVbWaveRefresh();
+  soVbHistoryUi();
+}
+function soVbUndo() {
+  const e = soVbUndoStack.pop();
+  if (!e) return;
+  soVbRedoStack.push({ label: e.label, snap: soVbSnapshot() });
+  soVbApplySnapshot(e.snap);
+  soVbState('Undid ' + e.label.toLowerCase());
+}
+function soVbRedo() {
+  const e = soVbRedoStack.pop();
+  if (!e) return;
+  soVbUndoStack.push({ label: e.label, snap: soVbSnapshot() });
+  soVbApplySnapshot(e.snap);
+  soVbState('Redid ' + e.label.toLowerCase());
+}
+function soVbSyncChainUi() {
+  const c = soVb.chain;
+  const set = (sel, v) => { const el = $(sel); if (el) el.value = v; };
+  set('#soVbPreset', c.preset); set('#soVbFun', c.fun);
+  set('#soVbTune', Math.round(c.tune * 100)); set('#soVbDeess', Math.round(c.deess * 100));
+  set('#soVbComp', Math.round(c.comp * 100)); set('#soVbEqLow', c.eqLow);
+  set('#soVbEqMid', c.eqMid); set('#soVbEqHigh', c.eqHigh);
+  set('#soVbDoubler', Math.round(c.doubler * 100)); set('#soVbReverb', Math.round(c.reverb * 100));
+  set('#soVbDelay', Math.round(c.delay * 100)); set('#soVbFunAmt', Math.round(c.funAmt * 100));
+}
 
 /* ---------- IndexedDB take storage ---------- */
 let soVbDb = null;
@@ -5620,8 +5713,10 @@ async function soVbLoadTakes() {
     for (const row of rows) {
       const layer = soVbLayer(row.layerId) || soVbLead();
       if (!layer || layer.takes.some(t => t.id === row.id)) continue;
-      layer.takes.push({ id: row.id, name: row.name, bpm: row.bpm, bars: row.bars, created: row.created,
-        raw: { sr: row.sr, channels: row.channels }, buffer: null });
+      const take = { id: row.id, name: row.name, bpm: row.bpm, bars: row.bars, created: row.created,
+        raw: { sr: row.sr, channels: row.channels }, buffer: null };
+      layer.takes.push(take);
+      soVbRegisterTake(take);
     }
     soVbMaterialize();
     soVbRenderLayers();
@@ -6201,7 +6296,11 @@ function soVbFinishPass(pass) {
   const n = layer.takes.length + 1;
   const take = { id: 'vb' + soUid(), name: 'Take ' + n, buffer, bpm: soVbRec.bpm,
     bars: soVbRec.bars, created: Date.now() };
+  soVbPushHistory('Record take');
   layer.takes.push(take);
+  soVbRegisterTake(take);
+  soVbWaveSel = { kind: 'take', layerId: layer.id, takeId: take.id };
+  soVbWaveView = { start: 0, dur: 1 }; soVbWaveSeek = 0;
   /* first take auto-comps every bar; later takes leave comp alone */
   if (layer.takes.length === 1) {
     for (let bar = 0; bar < patternLengthBars; bar++) layer.comp[bar] = take.id;
@@ -6321,6 +6420,228 @@ async function soVbExportLayers() {
   return n;
 }
 
+/* ---------- delete ---------- */
+function soVbDeleteTake(layer, take) {
+  soVbPushHistory('Delete take');
+  layer.takes = layer.takes.filter(t => t.id !== take.id);
+  Object.keys(layer.comp).forEach(bar => { if (layer.comp[bar] === take.id) delete layer.comp[bar]; });
+  soVbDeleteStoredTake(take.id);   /* PCM stays in registry for undo */
+  if (soVbWaveSel.kind === 'take' && soVbWaveSel.takeId === take.id) soVbWaveSel = { kind: 'keeper' };
+  soVbInvalidate(); soVbPersist(); soVbRenderLayers();
+  toast(take.name + ' deleted');
+}
+function soVbClearLayerTakes(layer) {
+  if (!layer.takes.length) return;
+  soVbPushHistory('Clear takes');
+  layer.takes.forEach(t => soVbDeleteStoredTake(t.id));
+  layer.takes = []; layer.comp = {};
+  if (soVbWaveSel.kind === 'take' && soVbWaveSel.layerId === layer.id) soVbWaveSel = { kind: 'keeper' };
+  soVbInvalidate(); soVbPersist(); soVbRenderLayers();
+  toast(layer.name + ' takes cleared');
+}
+function soVbClearAll() {
+  if (!confirm('Delete all vocal takes and layers?')) return false;
+  soVbPushHistory('Clear booth');
+  soVb.layers.forEach(l => l.takes.forEach(t => soVbDeleteStoredTake(t.id)));
+  soVb.layers = [{ id: 'lead', name: 'Lead', kind: 'lead', steps: 0, detune: 0, delayMs: 0, voices: 6,
+    mute: false, solo: false, vol: 0.9, pan: 0, preset: 'pop', takes: [], comp: {}, collapsed: false }];
+  soVb.recLayerId = 'lead';
+  soVbWaveSel = { kind: 'keeper' }; soVbWaveView = { start: 0, dur: 1 }; soVbWaveSeek = 0;
+  soVbWaveStop();
+  soVbInvalidate(); soVbPersist(); soVbRenderLayers();
+  toast('Vocal booth cleared');
+  return true;
+}
+
+/* ---------- big waveform view ---------- */
+const SO_VB_WAVE_COLORS = ['#34d399', '#38bdf8', '#fbbf24', '#f472b6', '#a78bfa', '#fb923c', '#4ade80', '#22d3ee'];
+function soVbWaveTakeColor(takeId) {
+  let h = 0;
+  for (let i = 0; i < takeId.length; i++) h = (h * 31 + takeId.charCodeAt(i)) >>> 0;
+  return SO_VB_WAVE_COLORS[h % SO_VB_WAVE_COLORS.length];
+}
+function soVbWaveSource() {
+  soVbMaterialize();
+  if (soVbWaveSel.kind === 'take') {
+    const layer = soVbLayer(soVbWaveSel.layerId);
+    const take = layer && layer.takes.find(t => t.id === soVbWaveSel.takeId);
+    if (take && take.buffer) return { buf: take.buffer, title: layer.name + ' · ' + take.name, layer, take };
+    soVbWaveSel = { kind: 'keeper' };
+  }
+  const lead = soVbLead();
+  if (lead && audioCtx && lead.takes.some(t => t.buffer)) {
+    const key = 'keeper|' + JSON.stringify(lead.comp) + '|' + lead.takes.map(t => t.id).join(',') +
+      '|' + bpm + '|' + patternLengthBars;
+    if (!soVbWaveCache || soVbWaveCache.key !== key) {
+      soVbWaveCache = { key, buf: soVbCompBuffer(lead, audioCtx), peaks: null };
+    }
+    return { buf: soVbWaveCache.buf, title: 'Keeper', layer: lead, take: null };
+  }
+  return { buf: null, title: 'Keeper', layer: lead, take: null };
+}
+function soVbWavePeaks(buf) {
+  const N = 2400, peaks = new Float32Array(N * 2);
+  const chans = [];
+  for (let c = 0; c < buf.numberOfChannels; c++) chans.push(buf.getChannelData(c));
+  const per = buf.length / N;
+  for (let i = 0; i < N; i++) {
+    let mn = 0, mx = 0;
+    const s0 = Math.floor(i * per), s1 = Math.min(buf.length, Math.floor((i + 1) * per));
+    const step = Math.max(1, Math.floor((s1 - s0) / 64));
+    for (const d of chans) for (let j = s0; j < s1; j += step) {
+      if (d[j] < mn) mn = d[j];
+      if (d[j] > mx) mx = d[j];
+    }
+    peaks[i * 2] = mn; peaks[i * 2 + 1] = mx;
+  }
+  return peaks;
+}
+function soVbWaveRefresh() {
+  const canvas = $('#soVbWave');
+  if (!canvas) return;
+  const title = $('#soVbWaveTitle');
+  const src = soVbWaveSource();
+  if (title) title.textContent = src.title;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const cw = canvas.clientWidth, ch = canvas.clientHeight;
+  if (cw > 0 && (canvas.width !== Math.round(cw * dpr) || canvas.height !== Math.round(ch * dpr))) {
+    canvas.width = Math.round(cw * dpr); canvas.height = Math.round(ch * dpr);
+  }
+  const g = canvas.getContext('2d');
+  const w = canvas.width, h = canvas.height;
+  g.clearRect(0, 0, w, h);
+  g.fillStyle = '#09090b'; g.fillRect(0, 0, w, h);
+  const bars = patternLengthBars;
+  const v0 = soVbWaveView.start, v1 = v0 + soVbWaveView.dur;
+  /* bar / beat grid */
+  for (let beat = 0; beat <= bars * 4; beat++) {
+    const f = beat / (bars * 4);
+    if (f < v0 || f > v1) continue;
+    const x = (f - v0) / soVbWaveView.dur * w;
+    g.fillStyle = beat % 4 === 0 ? '#3f3f46' : '#1f1f23';
+    g.fillRect(x, 0, beat % 4 === 0 ? Math.max(1, dpr) : 1, h);
+  }
+  g.fillStyle = '#27272a'; g.fillRect(0, h / 2, w, 1);
+  if (!src.buf) {
+    g.fillStyle = '#52525b';
+    g.font = Math.round(12 * dpr) + 'px sans-serif';
+    g.textAlign = 'center';
+    g.fillText('Record a take to see its waveform', w / 2, h / 2 - 6 * dpr);
+    soVbWavePlayhead();
+    return;
+  }
+  let peaks;
+  if (soVbWaveCache && soVbWaveCache.buf === src.buf && soVbWaveCache.peaks) peaks = soVbWaveCache.peaks;
+  else {
+    peaks = soVbWavePeaks(src.buf);
+    soVbWaveCache = { key: soVbWaveCache && soVbWaveCache.buf === src.buf ? soVbWaveCache.key : 'take|' + (src.take ? src.take.id : ''),
+      buf: src.buf, peaks };
+  }
+  const N = peaks.length / 2;
+  const lead = src.layer;
+  for (let x = 0; x < w; x++) {
+    const f = v0 + (x / w) * soVbWaveView.dur;
+    const bi = Math.min(N - 1, Math.floor(f * N));
+    const mn = peaks[bi * 2], mx = peaks[bi * 2 + 1];
+    const bar = Math.min(bars - 1, Math.floor(f * bars));
+    if (src.take) {
+      g.fillStyle = lead && lead.comp[bar] === src.take.id ? '#34d399' : '#7dd3fc';
+    } else {
+      const tid = lead && lead.comp[bar];
+      g.fillStyle = tid ? soVbWaveTakeColor(tid) : '#3f3f46';
+    }
+    const y0 = (1 - Math.max(mx, 0.004)) * h / 2;
+    const y1 = (1 - Math.min(mn, -0.004)) * h / 2;
+    g.fillRect(x, y0, 1, Math.max(1, y1 - y0));
+  }
+  /* bar numbers + keeper comp take names */
+  g.font = Math.round(10 * dpr) + 'px sans-serif';
+  g.textAlign = 'left';
+  for (let bar = 0; bar < bars; bar++) {
+    const f = bar / bars;
+    if (f < v0 || f > v1) continue;
+    const x = (f - v0) / soVbWaveView.dur * w + 3 * dpr;
+    g.fillStyle = '#71717a';
+    g.fillText(String(bar + 1), x, 12 * dpr);
+    if (!src.take && lead && lead.comp[bar]) {
+      const t = lead.takes.find(tk => tk.id === lead.comp[bar]);
+      if (t && w / bars / soVbWaveView.dur > 46 * dpr) {
+        g.fillStyle = soVbWaveTakeColor(t.id);
+        g.fillText(t.name, x, h - 5 * dpr);
+      }
+    }
+  }
+  soVbWavePlayhead();
+}
+function soVbWavePosSec() {
+  const src = soVbWaveSource();
+  const dur = src.buf ? src.buf.duration : soVbLoopDur();
+  if (soVbWavePlay && audioCtx) {
+    const p = soVbWavePlay.startOffset + (audioCtx.currentTime - soVbWavePlay.startCtx);
+    return ((p % dur) + dur) % dur;
+  }
+  if (soVb.keeperOn && soVbWaveSel.kind === 'keeper') return soVbLoopPos() * dur;
+  return Math.min(soVbWaveSeek, dur);
+}
+function soVbWavePlayhead() {
+  const line = $('#soVbWaveHead'), time = $('#soVbWaveTime'), canvas = $('#soVbWave');
+  if (!line || !canvas) return;
+  const src = soVbWaveSource();
+  const dur = src.buf ? src.buf.duration : soVbLoopDur();
+  const pos = soVbWavePosSec();
+  const f = dur ? pos / dur : 0;
+  const rel = (f - soVbWaveView.start) / soVbWaveView.dur;
+  if (rel < 0 || rel > 1) line.style.display = 'none';
+  else { line.style.display = ''; line.style.left = (rel * 100) + '%'; }
+  if (time) time.textContent = pos.toFixed(1) + ' / ' + dur.toFixed(1) + 's';
+  const btn = $('#soVbWavePlay');
+  if (btn) btn.textContent = soVbWavePlay ? 'Stop' : 'Play';
+}
+async function soVbWavePlayFrom(sec) {
+  await initAudio();
+  const src = soVbWaveSource();
+  if (!src.buf) { toast('No vocal takes yet'); return; }
+  soVbWaveStop();
+  const node = audioCtx.createBufferSource();
+  node.buffer = src.buf; node.loop = true;
+  node.connect(masterGain);
+  const offset = ((sec % src.buf.duration) + src.buf.duration) % src.buf.duration;
+  node.start(0, offset);
+  soVbWavePlay = { src: node, startCtx: audioCtx.currentTime, startOffset: offset, dur: src.buf.duration };
+  soVbWaveSeek = offset;
+  soVbWavePlayhead();
+}
+function soVbWaveStop() {
+  if (!soVbWavePlay) return;
+  soVbWaveSeek = soVbWavePosSec();
+  try { soVbWavePlay.src.stop(); soVbWavePlay.src.disconnect(); } catch (e) {}
+  soVbWavePlay = null;
+  soVbWavePlayhead();
+}
+function soVbWaveZoom(factor) {
+  const src = soVbWaveSource();
+  const dur = src.buf ? src.buf.duration : soVbLoopDur();
+  const center = dur ? soVbWavePosSec() / dur : 0.5;
+  const nd = soClamp(soVbWaveView.dur * factor, 0.04, 1);
+  soVbWaveView.dur = nd;
+  soVbWaveView.start = soClamp(center - nd / 2, 0, 1 - nd);
+  soVbWaveRefresh();
+}
+function soVbWaveSelectTake(layerId, takeId) {
+  soVbWaveSel = { kind: 'take', layerId, takeId };
+  soVbWaveView = { start: 0, dur: 1 }; soVbWaveSeek = 0;
+  soVbWaveStop();
+  soVbWaveRefresh();
+  const card = $('#soVbWaveCard');
+  if (card) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+function soVbWaveSelectKeeper() {
+  soVbWaveSel = { kind: 'keeper' };
+  soVbWaveView = { start: 0, dur: 1 }; soVbWaveSeek = 0;
+  soVbWaveStop();
+  soVbWaveRefresh();
+}
+
 /* ---------- UI ---------- */
 const SO_VB_BTN = 'h-8 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-medium';
 const SO_VB_SEL = 'h-8 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs max-w-full';
@@ -6357,10 +6678,15 @@ function soBuildVocalBooth() {
     '<div class="p-3 sm:p-4 rounded-2xl bg-zinc-950/70 border border-zinc-900">' +
       '<div class="flex items-center gap-2 flex-wrap">' +
         '<h3 class="font-semibold">Vocal Booth</h3>' +
+        '<button id="soVbUndo" class="' + SO_VB_BTN + ' opacity-40 flex items-center gap-1.5" disabled>' +
+          '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/></svg>Undo</button>' +
+        '<button id="soVbRedo" class="' + SO_VB_BTN + ' opacity-40 flex items-center gap-1.5" disabled>' +
+          '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m15 14 5-5-5-5"/><path d="M20 9H10a6 6 0 0 0 0 12h3"/></svg>Redo</button>' +
         '<span id="soVbPitchNote" class="text-sm mono text-zinc-500">–</span>' +
         '<div class="relative h-1.5 w-24 rounded bg-zinc-800 overflow-hidden"><div id="soVbPitchBar" class="absolute top-0 w-1.5 h-full bg-emerald-400 rounded" style="left:50%"></div></div>' +
         '<div class="flex-1"></div>' +
         '<span id="soVbLatency" class="text-[11px] text-zinc-500"></span>' +
+        '<button id="soVbClearAll" class="h-8 px-3 rounded-lg bg-zinc-900 hover:bg-red-950 border border-zinc-800 text-xs font-medium text-red-400">Clear all</button>' +
       '</div>' +
       '<div class="flex items-center gap-2 flex-wrap mt-2.5">' +
         '<button id="soVbRecBtn" class="h-9 px-4 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-sm font-medium flex items-center gap-2"></button>' +
@@ -6378,6 +6704,24 @@ function soBuildVocalBooth() {
         '<label class="flex items-center gap-1.5 text-[11px] text-zinc-400 flex-1 min-w-[150px]"><span class="shrink-0">Nudge ms</span>' +
           '<input id="soVbNudge" type="range" min="-120" max="120" value="' + soVb.nudgeMs + '" class="knob flex-1 min-w-0">' +
           '<span id="soVbNudgeVal" class="w-10 text-zinc-300">' + soVb.nudgeMs + '</span></label>' +
+      '</div>' +
+    '</div>' +
+    /* waveform card */
+    '<div id="soVbWaveCard" class="p-3 sm:p-4 rounded-2xl bg-zinc-950/70 border border-zinc-900">' +
+      '<div class="flex items-center gap-2 flex-wrap">' +
+        '<h3 class="font-semibold">Waveform</h3>' +
+        '<span id="soVbWaveTitle" class="text-xs text-emerald-300 font-medium">Keeper</span>' +
+        '<div class="flex-1"></div>' +
+        '<span id="soVbWaveTime" class="text-[11px] text-zinc-500 mono"></span>' +
+        '<button id="soVbWaveKeeper" class="' + SO_VB_BTN + '">Keeper</button>' +
+        '<button id="soVbWavePlay" class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium">Play</button>' +
+        '<button id="soVbWaveZoomOut" class="' + SO_VB_BTN + '" aria-label="Zoom out">−</button>' +
+        '<button id="soVbWaveZoomIn" class="' + SO_VB_BTN + '" aria-label="Zoom in">+</button>' +
+        '<button id="soVbWaveZoomFit" class="' + SO_VB_BTN + '">Fit</button>' +
+      '</div>' +
+      '<div class="relative mt-2.5 rounded-xl overflow-hidden border border-zinc-800">' +
+        '<canvas id="soVbWave" class="block w-full h-[120px] sm:h-[150px] cursor-pointer" style="touch-action:manipulation"></canvas>' +
+        '<div id="soVbWaveHead" class="absolute top-0 bottom-0 w-[2px] bg-white pointer-events-none" style="left:0%"></div>' +
       '</div>' +
     '</div>' +
     /* layers card */
@@ -6466,7 +6810,7 @@ function soBuildVocalBooth() {
   $('#soVbExportSamplesBtn').onclick = () => soVbExportMix(true);
   $('#soVbExportLayersBtn').onclick = () => soVbExportLayers();
   $('#soVbPreset').onchange = e => soVbApplyPreset(e.target.value);
-  $('#soVbFun').onchange = e => { soVb.chain.fun = e.target.value; soVbChainChanged(); };
+  $('#soVbFun').onchange = e => { soVbPushHistory('Voice'); soVb.chain.fun = e.target.value; soVbChainChanged(); };
   const chainSlider = (id, key, scale) => {
     $(id).oninput = e => { soVb.chain[key] = +e.target.value / scale; soVbChainChanged(); };
   };
@@ -6475,16 +6819,62 @@ function soBuildVocalBooth() {
   chainSlider('#soVbEqMid', 'eqMid', 1); chainSlider('#soVbEqHigh', 'eqHigh', 1);
   chainSlider('#soVbDoubler', 'doubler', 100); chainSlider('#soVbReverb', 'reverb', 100);
   chainSlider('#soVbDelay', 'delay', 100); chainSlider('#soVbFunAmt', 'funAmt', 100);
+  $('#soVbUndo').onclick = soVbUndo;
+  $('#soVbRedo').onclick = soVbRedo;
+  $('#soVbClearAll').onclick = soVbClearAll;
+  $('#soVbWaveKeeper').onclick = soVbWaveSelectKeeper;
+  $('#soVbWavePlay').onclick = () => { if (soVbWavePlay) soVbWaveStop(); else soVbWavePlayFrom(soVbWaveSeek); };
+  $('#soVbWaveZoomIn').onclick = () => soVbWaveZoom(0.5);
+  $('#soVbWaveZoomOut').onclick = () => soVbWaveZoom(2);
+  $('#soVbWaveZoomFit').onclick = () => { soVbWaveView = { start: 0, dur: 1 }; soVbWaveRefresh(); };
+  $('#soVbWave').onclick = e => {
+    const r = e.currentTarget.getBoundingClientRect();
+    const f = soVbWaveView.start + soClamp((e.clientX - r.left) / r.width, 0, 1) * soVbWaveView.dur;
+    const src = soVbWaveSource();
+    const dur = src.buf ? src.buf.duration : soVbLoopDur();
+    soVbWavePlayFrom(f * dur);
+  };
+  /* history capture for continuous controls: snapshot before the
+     gesture, commit it to the undo stack when the control changes */
+  const capturePending = e => {
+    if (e.target.matches && e.target.matches('input, select, textarea')) soVbPendingSnap = soVbSnapshot();
+  };
+  section.addEventListener('pointerdown', capturePending, true);
+  section.addEventListener('focusin', capturePending, true);
+  section.addEventListener('change', e => {
+    if (soVbPendingSnap && e.target.matches && e.target.matches('input, select, textarea')) {
+      const top = soVbUndoStack[soVbUndoStack.length - 1];
+      if (JSON.stringify(soVbPendingSnap) !== JSON.stringify(soVbSnapshot()) &&
+          (!top || JSON.stringify(top.snap) !== JSON.stringify(soVbPendingSnap))) {
+        soVbUndoStack.push({ label: 'Edit', snap: soVbPendingSnap });
+        if (soVbUndoStack.length > 50) soVbUndoStack.shift();
+        soVbRedoStack = [];
+        soVbHistoryUi();
+      }
+    }
+    soVbPendingSnap = null;
+  });
+  document.addEventListener('keydown', e => {
+    if (soActiveTab !== 'vocal') return;
+    if (!(e.ctrlKey || e.metaKey)) return;
+    const t = e.target;
+    if (t && t.matches && t.matches('textarea, input, select')) return;
+    const k = e.key.toLowerCase();
+    if (k === 'z' && !e.shiftKey) { e.preventDefault(); soVbUndo(); }
+    else if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); soVbRedo(); }
+  });
+  window.addEventListener('resize', () => { if (soActiveTab === 'vocal') soVbWaveRefresh(); });
   $('#soVbLyrics').oninput = e => { soVb.lyrics = e.target.value; soVbPersist(); soVbRenderLyrics(); };
   $('#soVbLyricTap').onclick = () => {
     const lines = soVbLyricLines();
     if (!lines.length) return;
+    soVbPushHistory('Lyric timing');
     if (soVb.lyricTapNext >= lines.length) soVb.lyricTapNext = 0;
     soVb.lyricTimes[soVb.lyricTapNext] = soVbLoopPos();
     soVb.lyricTapNext++;
     soVbPersist(); soVbRenderLyrics();
   };
-  $('#soVbLyricClear').onclick = () => { soVb.lyricTimes = []; soVb.lyricTapNext = 0; soVbPersist(); soVbRenderLyrics(); };
+  $('#soVbLyricClear').onclick = () => { soVbPushHistory('Lyric timing'); soVb.lyricTimes = []; soVb.lyricTapNext = 0; soVbPersist(); soVbRenderLyrics(); };
   btn.onclick = () => {
     $$('.tab-btn').forEach(x => x.classList.remove('active', 'bg-zinc-800', 'text-white'));
     btn.classList.add('active', 'bg-zinc-800', 'text-white');
@@ -6492,11 +6882,17 @@ function soBuildVocalBooth() {
     section.classList.remove('hidden');
     soActiveTab = 'vocal';
     soVbMaterialize(); soVbRenderLayers(); soVbRenderLyrics();
+    soVbWaveRefresh();
     soRefreshToolbar();
   };
   soVbRenderLayers(); soVbRenderLyrics();
   soVbLoadTakes();
-  setInterval(() => { if (soActiveTab === 'vocal') soVbLyricHighlight(); }, 120);
+  soVbHistoryUi();
+  setInterval(() => {
+    if (soActiveTab !== 'vocal') return;
+    soVbLyricHighlight();
+    soVbWavePlayhead();
+  }, 50);
 }
 function soVbChainChanged() {
   soVbPersist();
@@ -6504,6 +6900,7 @@ function soVbChainChanged() {
   if (soVbKeeper && !soVb.print) { /* next Play vocal picks it up */ }
 }
 function soVbApplyPreset(id) {
+  soVbPushHistory('Chain preset');
   const fun = soVb.chain.fun, funAmt = soVb.chain.funAmt;
   soVb.chain = Object.assign({ preset: id, fun, funAmt }, SO_VB_PRESETS[id]);
   const c = soVb.chain;
@@ -6528,6 +6925,7 @@ function soVbAddLayer(kind) {
     pan: kind === 'double' ? (n % 2 ? -0.6 : 0.6) : 0,
     preset: 'pop', takes: [], comp: {}, collapsed: false,
   };
+  soVbPushHistory('Add layer');
   soVb.layers.push(layer);
   if (kind === 'rec') soVb.recLayerId = layer.id;
   soVbInvalidate(); soVbPersist(); soVbRenderLayers();
@@ -6536,6 +6934,7 @@ function soVbAddLayer(kind) {
 function soVbRemoveLayer(id) {
   const layer = soVbLayer(id);
   if (!layer || layer.kind === 'lead') return;
+  soVbPushHistory('Delete layer');
   layer.takes.forEach(t => soVbDeleteStoredTake(t.id));
   soVb.layers = soVb.layers.filter(l => l.id !== id);
   if (soVb.recLayerId === id) soVb.recLayerId = 'lead';
@@ -6595,7 +6994,8 @@ function soVbRenderLayers() {
           (layer.mute ? 'bg-amber-600 border-amber-500 text-white' : 'bg-zinc-900 border-zinc-800 text-zinc-400') + '">M</button>' +
         '<button data-vb-solo aria-pressed="' + layer.solo + '" class="h-7 w-8 rounded-lg border text-xs font-bold ' +
           (layer.solo ? 'bg-emerald-600 border-emerald-500 text-white' : 'bg-zinc-900 border-zinc-800 text-zinc-400') + '">S</button>' +
-        (layer.kind !== 'lead' ? '<button data-vb-remove class="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-zinc-400">Remove</button>' : '') +
+        (isRec && layer.takes.length ? '<button data-vb-clear-takes class="h-7 px-2 rounded-lg bg-zinc-900 hover:bg-red-950 border border-zinc-800 text-xs text-red-400">Clear takes</button>' : '') +
+        (layer.kind !== 'lead' ? '<button data-vb-remove class="h-7 px-2 rounded-lg bg-zinc-900 hover:bg-red-950 border border-zinc-800 text-xs text-red-400">Delete layer</button>' : '') +
       '</div>' +
       '<div data-vb-body class="' + (layer.collapsed ? 'hidden' : '') + '">' +
         '<div class="flex items-center gap-3 flex-wrap mt-2">' +
@@ -6613,15 +7013,17 @@ function soVbRenderLayers() {
     wrap.appendChild(card);
     const q = sel => card.querySelector(sel);
     q('[data-vb-collapse]').onclick = () => { layer.collapsed = !layer.collapsed; soVbPersist(); soVbRenderLayers(); };
-    q('[data-vb-mute]').onclick = () => { layer.mute = !layer.mute; soVbPersist(); soVbRenderLayers(); };
-    q('[data-vb-solo]').onclick = () => { layer.solo = !layer.solo; soVbPersist(); soVbRenderLayers(); };
+    q('[data-vb-mute]').onclick = () => { soVbPushHistory('Mute'); layer.mute = !layer.mute; soVbPersist(); soVbRenderLayers(); };
+    q('[data-vb-solo]').onclick = () => { soVbPushHistory('Solo'); layer.solo = !layer.solo; soVbPersist(); soVbRenderLayers(); };
     const rm = q('[data-vb-remove]');
     if (rm) rm.onclick = () => soVbRemoveLayer(layer.id);
+    const ct = q('[data-vb-clear-takes]');
+    if (ct) ct.onclick = () => soVbClearLayerTakes(layer);
     q('[data-vb-vol]').oninput = e => { layer.vol = +e.target.value / 100; soVbPersist(); };
     q('[data-vb-pan]').oninput = e => { layer.pan = +e.target.value / 100; soVbPersist(); };
-    q('[data-vb-preset]').onchange = e => { layer.preset = e.target.value; soVbPersist(); };
+    q('[data-vb-preset]').onchange = e => { soVbPushHistory('Layer preset'); layer.preset = e.target.value; soVbPersist(); };
     const steps = q('[data-vb-steps]');
-    if (steps) steps.onchange = e => { layer.steps = +e.target.value; layer._render = null; soVbInvalidate(); soVbPersist(); };
+    if (steps) steps.onchange = e => { soVbPushHistory('Harmony'); layer.steps = +e.target.value; layer._render = null; soVbInvalidate(); soVbPersist(); };
     const det = q('[data-vb-detune]');
     if (det) det.oninput = e => { layer.detune = +e.target.value; layer._render = null; soVbInvalidate(); soVbPersist(); };
     const dly = q('[data-vb-delay]');
@@ -6634,6 +7036,7 @@ function soVbRenderLayers() {
     };
     if (isRec) soVbRenderTakes(layer, q('[data-vb-takes]'));
   });
+  soVbWaveRefresh();
 }
 function soVbRenderTakes(layer, wrap) {
   if (!wrap) return;
@@ -6650,31 +7053,29 @@ function soVbRenderTakes(layer, wrap) {
     for (let bar = 0; bar < bars; bar++) if (layer.comp[bar] === take.id) compBars.push(bar);
     row.innerHTML =
       '<span class="text-xs font-medium w-14 shrink-0 truncate">' + soEsc(take.name) + '</span>' +
-      '<canvas width="480" height="36" class="flex-1 min-w-0 h-9 rounded cursor-pointer" title="Tap a bar to comp it"></canvas>' +
-      '<button data-vb-take-play class="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs shrink-0">Play</button>' +
-      '<button data-vb-take-del class="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-zinc-400 shrink-0">Delete</button>';
+      '<canvas width="480" height="48" class="flex-1 min-w-[90px] h-12 rounded cursor-pointer" title="Tap a bar to comp it"></canvas>' +
+      '<button data-vb-take-view class="h-8 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs shrink-0">Wave</button>' +
+      '<button data-vb-take-play class="h-8 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs shrink-0">Play</button>' +
+      '<button data-vb-take-del class="h-8 px-2.5 rounded-lg bg-zinc-900 hover:bg-red-950 border border-zinc-800 text-xs text-red-400 shrink-0">Delete</button>';
     wrap.appendChild(row);
     const canvas = row.querySelector('canvas');
     soVbDrawWave(canvas, take.buffer, compBars, bars);
     canvas.onclick = e => {
       const r = canvas.getBoundingClientRect();
       const bar = soClamp(Math.floor((e.clientX - r.left) / r.width * bars), 0, bars - 1);
+      soVbPushHistory('Comp');
       if (layer.comp[bar] === take.id) delete layer.comp[bar];
       else layer.comp[bar] = take.id;
       soVbInvalidate(); soVbPersist(); soVbRenderLayers();
     };
+    row.querySelector('[data-vb-take-view]').onclick = () => soVbWaveSelectTake(layer.id, take.id);
     row.querySelector('[data-vb-take-play]').onclick = async () => {
       await initAudio(); soVbMaterialize();
       if (!take.buffer) return;
       const src = audioCtx.createBufferSource(); src.buffer = take.buffer;
       src.connect(masterGain); src.start();
     };
-    row.querySelector('[data-vb-take-del]').onclick = () => {
-      layer.takes = layer.takes.filter(t => t.id !== take.id);
-      Object.keys(layer.comp).forEach(bar => { if (layer.comp[bar] === take.id) delete layer.comp[bar]; });
-      soVbDeleteStoredTake(take.id);
-      soVbInvalidate(); soVbPersist(); soVbRenderLayers();
-    };
+    row.querySelector('[data-vb-take-del]').onclick = () => soVbDeleteTake(layer, take);
   });
 }
 /* ---------- lyrics ---------- */
@@ -6726,7 +7127,9 @@ SO.vocal = {
     const layer = soVbLayer(layerId) || soVbLead();
     const take = { id: 'vb' + soUid(), name: name || ('Take ' + (layer.takes.length + 1)),
       buffer, bpm, bars: patternLengthBars, created: Date.now() };
+    soVbPushHistory('Record take');
     layer.takes.push(take);
+    soVbRegisterTake(take);
     if (layer.takes.length === 1) for (let bar = 0; bar < patternLengthBars; bar++) layer.comp[bar] = take.id;
     soVbStoreTake(take, layer.id);
     soVbInvalidate(); soVbPersist(); soVbRenderLayers();
@@ -6734,9 +7137,28 @@ SO.vocal = {
   },
   compAssign: (layerId, bar, takeId) => {
     const layer = soVbLayer(layerId);
+    soVbPushHistory('Comp');
     if (takeId) layer.comp[bar] = takeId; else delete layer.comp[bar];
     soVbInvalidate(); soVbPersist(); soVbRenderLayers();
   },
+  undo: soVbUndo,
+  redo: soVbRedo,
+  history: () => ({ undo: soVbUndoStack.map(e => e.label), redo: soVbRedoStack.map(e => e.label) }),
+  deleteTake: (layerId, takeId) => {
+    const layer = soVbLayer(layerId);
+    const take = layer && layer.takes.find(t => t.id === takeId);
+    if (take) soVbDeleteTake(layer, take);
+  },
+  clearLayerTakes: id => { const l = soVbLayer(id); if (l) soVbClearLayerTakes(l); },
+  clearAll: soVbClearAll,
+  waveSelectTake: soVbWaveSelectTake,
+  waveSelectKeeper: soVbWaveSelectKeeper,
+  waveState: () => ({ sel: Object.assign({}, soVbWaveSel), view: Object.assign({}, soVbWaveView),
+    seek: soVbWaveSeek, pos: soVbWavePosSec(), playing: !!soVbWavePlay,
+    title: (document.querySelector('#soVbWaveTitle') || {}).textContent || '' }),
+  wavePlayFrom: soVbWavePlayFrom,
+  waveStop: soVbWaveStop,
+  waveZoom: soVbWaveZoom,
   layerBuffer: id => soVbLayerBuffer(soVbLayer(id), audioCtx),
   renderMix: print => soVbRenderMix(print),
   renderLayerPrint: id => soVbRenderLayerPrint(soVbLayer(id)),
