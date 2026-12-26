@@ -8050,6 +8050,414 @@ SO.projects = {
   apply: soProjApply,
 };
 
+/* ================= 14. Multi-touch drum kit =================
+   Performance pads + kit layout, modifiable pieces, loop recorder.
+   Pads play built-in drum sounds (through their mixer channels) or
+   Samples-panel samples. Velocity from hit position (center = hard)
+   and contact size where the device reports it. Closed hat chokes a
+   ringing open-hat sample. Loop recorder captures live hits over
+   N bars, quantizes to the 16th grid (swing-aware), overdubs in
+   layers with undo, plays back through the scheduler so it syncs
+   and stops with the transport, and can write into the pattern. */
+const SO_KIT_COLORS = ['#f43f5e', '#06b6d4', '#eab308', '#f97316', '#8b5cf6', '#10b981', '#ef4444', '#3b82f6', '#ec4899', '#84cc16', '#f59e0b', '#a1a1aa'];
+const SO_KIT_DEFAULT = [
+  ['Kick', 'kick'], ['Snare', 'snare'], ['C Hat', 'chat'], ['O Hat', 'ohat'],
+  ['Clap', 'clap'], ['Tom', 'tom'], ['Crash', 'crash'], ['Ride', 'ride'],
+  ['Perc', 'perc'], ['C-Bell', 'cowbell'], ['Shaker', 'shaker'], ['Rim', 'rim'],
+];
+let soKit = { view: 'pads', pads: null, presets: {}, bars: 1, quantize: '16', countIn: false };
+try { Object.assign(soKit, JSON.parse(localStorage.getItem('so-kit') || '{}')); } catch (e) {}
+if (!Array.isArray(soKit.pads) || !soKit.pads.length) {
+  soKit.pads = SO_KIT_DEFAULT.map(([name, sound], i) => ({
+    id: 'pad' + i, name, sound: 'drum:' + sound, color: SO_KIT_COLORS[i % SO_KIT_COLORS.length], size: 'M',
+  }));
+}
+let soKitEdit = false, soKitEditId = null;
+const soKitHitLog = [];
+const soKitActiveSrc = {}; // padId -> {src, gain} for choke
+let soKitLoop = { layers: [], recording: false, recStart: 0, recLayer: null, countInUntil: 0 };
+function soKitPersist() { try { localStorage.setItem('so-kit', JSON.stringify(soKit)); } catch (e) {} }
+function soKitTrackIdx(drumId) { return trackDefs.findIndex(t => t.id === drumId); }
+function soKitPadSoundLabel(pad) {
+  if (pad.sound.startsWith('sample:')) {
+    const s = (typeof soSamples !== 'undefined' ? soSamples : []).find(x => x.id === pad.sound.slice(7));
+    return s ? s.name : 'Sample (missing)';
+  }
+  const d = trackDefs.find(t => t.id === pad.sound.slice(5));
+  return d ? d.name : pad.sound;
+}
+async function soKitHit(pad, vel, when) {
+  await initAudio();
+  // initAudio sets audioCtx before tracks exist (worklet await) — a
+  // simultaneous multi-touch first hit must wait for the mixer channels
+  for (let i = 0; i < 150 && !(typeof tracks !== 'undefined' && tracks.kick); i++) {
+    await new Promise(r => setTimeout(r, 20));
+  }
+  const time = when || audioCtx.currentTime;
+  vel = soClamp(vel == null ? 0.9 : vel, 0.05, 1);
+  // choke: closed hat stops a ringing open-hat sample (and vice versa)
+  const chokePairs = { chat: 'ohat', ohat: 'chat' };
+  const drumId = pad.sound.startsWith('drum:') ? pad.sound.slice(5) : null;
+  if (drumId && chokePairs[drumId]) {
+    for (const other of soKit.pads) {
+      if (other.sound === 'drum:' + chokePairs[drumId] && soKitActiveSrc[other.id]) {
+        try { soKitActiveSrc[other.id].gain.gain.setTargetAtTime(0.001, time, 0.01); soKitActiveSrc[other.id].src.stop(time + 0.05); } catch (e) {}
+        delete soKitActiveSrc[other.id];
+      }
+    }
+  }
+  if (pad.sound.startsWith('sample:')) {
+    const s = (typeof soSamples !== 'undefined' ? soSamples : []).find(x => x.id === pad.sound.slice(7));
+    if (s && s.buffer) {
+      const src = audioCtx.createBufferSource(); src.buffer = s.buffer;
+      const g = audioCtx.createGain(); g.gain.value = vel;
+      src.connect(g); g.connect(masterGain); src.start(time);
+      soKitActiveSrc[pad.id] = { src, gain: g };
+    } else { toast('Sample missing — re-import it'); return false; }
+  } else if (drumId) {
+    const ti = soKitTrackIdx(drumId);
+    if (ti < 0) return false;
+    playSound(ti, time, sounds[ti] || 0, vel);
+  }
+  soKitHitLog.push({ pad: pad.id, name: pad.name, sound: pad.sound, vel: Math.round(vel * 100) / 100 });
+  if (soKitHitLog.length > 300) soKitHitLog.splice(0, soKitHitLog.length - 300);
+  soKitFlash(pad.id);
+  if (soKitLoop.recording && !when) soKitLoopCapture(pad, vel);
+  return true;
+}
+function soKitFlash(padId) {
+  document.querySelectorAll('[data-kit-pad="' + padId + '"]').forEach(el => {
+    el.classList.add('so-kit-lit');
+    clearTimeout(el._litT);
+    el._litT = setTimeout(() => el.classList.remove('so-kit-lit'), 130);
+  });
+}
+/* ---- loop recorder ---- */
+function soKitStepDur() { return 60 / bpm / 4; }
+function soKitLoopSteps() { return soKit.bars * 16; }
+async function soKitLoopRecord() {
+  await initAudio();
+  if (soKitLoop.recording) { soKitLoopStopRecord(); return; }
+  if (!isPlaying) { const pb = $('#playBtn'); if (pb) pb.click(); }
+  const barDur = soKitStepDur() * 16;
+  const now = audioCtx.currentTime;
+  // align loop start to the next bar boundary of the running transport
+  const stepsIn = (typeof currentStep === 'number' ? currentStep : 0) % 16;
+  let start = now + (16 - stepsIn) * soKitStepDur();
+  if (soKit.countIn) {
+    for (let i = 0; i < 4; i++) {
+      const t = start - barDur + i * soKitStepDur() * 4;
+      if (t > now) { const ti = soKitTrackIdx('clave'); if (ti >= 0) playSound(ti, t, 0, i === 0 ? 0.9 : 0.55); }
+    }
+    toast('Count-in…');
+  }
+  soKitLoop.recording = true;
+  soKitLoop.recStart = start;
+  soKitLoop.recLayer = [];
+  soKitLoopUi();
+  const totalMs = (start - now + soKit.bars * barDur) * 1000;
+  soKitLoop._stopT = setTimeout(() => soKitLoopStopRecord(), totalMs);
+}
+function soKitLoopCapture(pad, vel) {
+  if (!audioCtx) return;
+  const loopDur = soKitLoopSteps() * soKitStepDur();
+  let off = audioCtx.currentTime - soKitLoop.recStart;
+  if (off < -0.05) return; // count-in hits don't record
+  off = ((off % loopDur) + loopDur) % loopDur;
+  let stepF = off / soKitStepDur();
+  let step;
+  if (soKit.quantize === '16') {
+    step = Math.round(stepF) % soKitLoopSteps();
+  } else {
+    step = Math.floor(stepF) % soKitLoopSteps();
+  }
+  soKitLoop.recLayer.push({ pad: pad.id, sound: pad.sound, step, stepF: Math.round(stepF * 100) / 100, vel });
+  soKitLoopUi();
+}
+function soKitLoopStopRecord() {
+  if (!soKitLoop.recording) return;
+  clearTimeout(soKitLoop._stopT);
+  soKitLoop.recording = false;
+  if (soKitLoop.recLayer && soKitLoop.recLayer.length) {
+    soKitLoop.layers.push(soKitLoop.recLayer);
+    toast('Loop layer ' + soKitLoop.layers.length + ' — ' + soKitLoop.recLayer.length + ' hits');
+  }
+  soKitLoop.recLayer = null;
+  soKitLoopUi();
+}
+function soKitLoopWritePattern() {
+  let written = 0, skipped = 0;
+  for (const layer of soKitLoop.layers) for (const hit of layer) {
+    if (!hit.sound.startsWith('drum:')) { skipped++; continue; }
+    const ti = soKitTrackIdx(hit.sound.slice(5));
+    if (ti < 0 || !pattern[ti]) { skipped++; continue; }
+    pattern[ti][hit.step % 128] = Math.max(pattern[ti][hit.step % 128] || 0, hit.vel);
+    written++;
+  }
+  if (typeof renderSequencer === 'function') renderSequencer();
+  toast('Wrote ' + written + ' hits to pattern' + (skipped ? ' (' + skipped + ' sample hits skipped)' : ''));
+  return { written, skipped };
+}
+/* scheduler hook: loop playback + pad lights from sequencer hits */
+const _soKitScheduleStep = scheduleStep;
+scheduleStep = function (step, time, mode) {
+  _soKitScheduleStep(step, time, mode);
+  if (mode !== 'pattern') return;
+  const delayMs = Math.max(0, (time - audioCtx.currentTime) * 1000);
+  // light pads for sequencer drum hits
+  for (let ti = 0; ti < 14; ti++) {
+    if (pattern[ti] && pattern[ti][step % 128] > 0.01) {
+      const drumId = trackDefs[ti].id;
+      const pad = soKit.pads.find(p => p.sound === 'drum:' + drumId);
+      if (pad) setTimeout(() => soKitFlash(pad.id), delayMs);
+    }
+  }
+  // loop layers
+  if (soKitLoop.layers.length) {
+    const ls = step % soKitLoopSteps();
+    for (const layer of soKitLoop.layers) for (const hit of layer) {
+      if (hit.step !== ls) continue;
+      const pad = soKit.pads.find(p => p.id === hit.pad) || { id: hit.pad, name: hit.pad, sound: hit.sound };
+      // swing: odd 16ths lean late like the sequencer
+      const t = time + (ls % 2 === 1 ? (swing / 100) * soKitStepDur() * 0.6 : 0);
+      soKitHit(pad, hit.vel, t);
+      setTimeout(() => soKitFlash(pad.id), Math.max(0, (t - audioCtx.currentTime) * 1000));
+    }
+  }
+};
+function soKitLoopUi() {
+  const rec = $('#soKitRec'), info = $('#soKitLoopInfo');
+  if (rec) {
+    rec.textContent = soKitLoop.recording ? 'Stop' : 'Record loop';
+    rec.classList.toggle('bg-red-600', soKitLoop.recording);
+    rec.classList.toggle('text-white', soKitLoop.recording);
+  }
+  if (info) {
+    const hits = soKitLoop.layers.reduce((a, l) => a + l.length, 0) +
+      (soKitLoop.recLayer ? soKitLoop.recLayer.length : 0);
+    info.textContent = soKitLoop.layers.length + ' layer' + (soKitLoop.layers.length === 1 ? '' : 's') +
+      ' · ' + hits + ' hits';
+  }
+}
+function soBuildKit() {
+  if ($('#tab-kit')) return;
+  const style = document.createElement('style');
+  style.textContent =
+    '.so-kit-pad{position:relative;border-radius:18px;border:2px solid rgba(255,255,255,.08);' +
+    'display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;' +
+    'touch-action:none;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;' +
+    'transition:filter .06s,transform .06s;cursor:pointer;min-height:0}' +
+    '.so-kit-pad.so-kit-lit{filter:brightness(1.9);transform:scale(.97)}' +
+    '.so-kit-cym{border-radius:50%}';
+  document.head.appendChild(style);
+  const fretBtn = document.querySelector('[data-tab="fret"]');
+  const btn = document.createElement('button');
+  btn.className = 'tab-btn px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-200 transition';
+  btn.dataset.tab = 'kit';
+  btn.textContent = 'Kit';
+  if (fretBtn) fretBtn.after(btn);
+  const section = document.createElement('section');
+  section.id = 'tab-kit';
+  section.className = 'tab-panel absolute inset-0 overflow-hidden hidden';
+  section.innerHTML =
+    '<div class="h-full flex flex-col max-w-[760px] mx-auto p-2 gap-1.5" style="height:100%;display:flex;flex-direction:column;max-width:760px;margin:0 auto;padding:8px;gap:6px;box-sizing:border-box">' +
+      '<div class="flex items-center gap-1.5 overflow-x-auto" style="display:flex;align-items:center;gap:6px;overflow-x:auto;scrollbar-width:none">' +
+        '<div class="flex rounded-lg border border-zinc-800 overflow-hidden shrink-0">' +
+          '<button data-kit-view="pads" class="h-8 px-3 text-xs bg-zinc-900">Pads</button>' +
+          '<button data-kit-view="kit" class="h-8 px-3 text-xs bg-zinc-900">Kit</button></div>' +
+        '<button id="soKitEdit" aria-pressed="false" class="h-8 px-3 shrink-0 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">Edit</button>' +
+        '<button id="soKitAdd" class="h-8 px-3 shrink-0 rounded-lg bg-zinc-900 border border-zinc-800 text-xs hidden">Add pad</button>' +
+        '<select id="soKitPreset" class="h-8 px-2 shrink-0 rounded-lg bg-zinc-900 border border-zinc-800 text-xs"><option value="">Presets</option></select>' +
+        '<button id="soKitPresetSave" class="h-8 px-3 shrink-0 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">Save kit</button>' +
+        '<span class="w-px h-6 bg-zinc-800 shrink-0"></span>' +
+        '<button id="soKitRec" class="h-8 px-3 shrink-0 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">Record loop</button>' +
+        '<select id="soKitBars" class="h-8 px-2 shrink-0 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
+          [1, 2, 4].map(n => '<option value="' + n + '">' + n + ' bar' + (n > 1 ? 's' : '') + '</option>').join('') + '</select>' +
+        '<select id="soKitQuant" class="h-8 px-2 shrink-0 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
+          '<option value="16">Quantize 1/16</option><option value="off">Quantize off</option></select>' +
+        '<label class="flex items-center gap-1 text-xs text-zinc-400 shrink-0"><input type="checkbox" id="soKitCount"> Count-in</label>' +
+        '<button id="soKitUndo" class="h-8 px-3 shrink-0 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">Undo layer</button>' +
+        '<button id="soKitClear" class="h-8 px-3 shrink-0 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">Clear</button>' +
+        '<button id="soKitWrite" class="h-8 px-3 shrink-0 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">To pattern</button>' +
+        '<span id="soKitLoopInfo" class="text-[11px] mono text-zinc-500 shrink-0"></span>' +
+      '</div>' +
+      '<div id="soKitEditor" class="hidden flex-wrap items-center gap-1.5 rounded-xl border border-zinc-800 bg-zinc-950 p-2"></div>' +
+      '<div id="soKitSurface" class="flex-1 min-h-0 relative" style="flex:1;min-height:0;position:relative"></div>' +
+    '</div>';
+  (document.querySelector('main') || document.body).appendChild(section);
+  btn.onclick = () => {
+    document.querySelectorAll('.tab-btn').forEach(x => x.classList.remove('active', 'bg-zinc-800', 'text-white'));
+    btn.classList.add('active', 'bg-zinc-800', 'text-white');
+    document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
+    section.classList.remove('hidden');
+    soActiveTab = 'kit';
+    soKitRender();
+  };
+  document.querySelectorAll('[data-kit-view]').forEach(b => b.onclick = () => {
+    soKit.view = b.dataset.kitView; soKitPersist(); soKitRender();
+  });
+  $('#soKitEdit').onclick = e => {
+    soKitEdit = !soKitEdit;
+    e.target.setAttribute('aria-pressed', String(soKitEdit));
+    e.target.classList.toggle('bg-emerald-600', soKitEdit);
+    e.target.classList.toggle('text-white', soKitEdit);
+    $('#soKitAdd').classList.toggle('hidden', !soKitEdit);
+    if (!soKitEdit) { soKitEditId = null; $('#soKitEditor').classList.add('hidden'); }
+    soKitRender();
+  };
+  $('#soKitAdd').onclick = () => {
+    const id = 'pad' + Date.now().toString(36);
+    soKit.pads.push({ id, name: 'Pad', sound: 'drum:perc', color: SO_KIT_COLORS[soKit.pads.length % SO_KIT_COLORS.length], size: 'M' });
+    soKitPersist(); soKitEditId = id; soKitRender();
+  };
+  $('#soKitBars').value = String(soKit.bars);
+  $('#soKitBars').onchange = e => { soKit.bars = +e.target.value; soKitPersist(); };
+  $('#soKitQuant').value = soKit.quantize;
+  $('#soKitQuant').onchange = e => { soKit.quantize = e.target.value; soKitPersist(); };
+  $('#soKitCount').checked = !!soKit.countIn;
+  $('#soKitCount').onchange = e => { soKit.countIn = e.target.checked; soKitPersist(); };
+  $('#soKitRec').onclick = () => soKitLoopRecord();
+  $('#soKitUndo').onclick = () => { soKitLoop.layers.pop(); soKitLoopUi(); };
+  $('#soKitClear').onclick = () => { soKitLoop.layers = []; soKitLoopUi(); };
+  $('#soKitWrite').onclick = () => soKitLoopWritePattern();
+  $('#soKitPresetSave').onclick = () => {
+    const name = prompt('Kit name');
+    if (!name) return;
+    soKit.presets[name] = JSON.parse(JSON.stringify(soKit.pads));
+    soKitPersist(); soKitPresetRow(); toast('Kit saved: ' + name);
+  };
+  $('#soKitPreset').onchange = e => {
+    const name = e.target.value;
+    if (name && soKit.presets[name]) {
+      soKit.pads = JSON.parse(JSON.stringify(soKit.presets[name]));
+      soKitPersist(); soKitRender();
+    }
+    e.target.value = '';
+  };
+  soKitPresetRow();
+  soKitRender();
+  soKitLoopUi();
+}
+function soKitPresetRow() {
+  const sel = $('#soKitPreset');
+  if (!sel) return;
+  sel.innerHTML = '<option value="">Presets</option>' +
+    Object.keys(soKit.presets).map(n => '<option>' + n + '</option>').join('');
+}
+const SO_KIT_POS = { // kit layout slots by drum id: [left%, top%, w%, h%, round]
+  crash: [2, 2, 30, 26, 1], ride: [68, 2, 30, 26, 1], ohat: [2, 30, 24, 22, 1], chat: [26, 30, 20, 20, 1],
+  tom: [48, 28, 24, 24, 0], snare: [8, 56, 30, 30, 0], kick: [40, 54, 34, 40, 0], clap: [76, 52, 22, 20, 0],
+  perc: [76, 74, 22, 20, 0], cowbell: [2, 88, 22, 11, 0], shaker: [26, 88, 22, 11, 0], rim: [76, 32, 22, 18, 0],
+  sub: [50, 88, 24, 11, 0], clave: [26, 52, 18, 16, 0],
+};
+function soKitRender() {
+  const surf = $('#soKitSurface');
+  if (!surf) return;
+  document.querySelectorAll('[data-kit-view]').forEach(b => {
+    const on = b.dataset.kitView === soKit.view;
+    b.className = 'h-8 px-3 text-xs ' + (on ? 'bg-emerald-600 text-white' : 'bg-zinc-900 text-zinc-400');
+  });
+  surf.innerHTML = '';
+  const grid = soKit.view !== 'kit';
+  if (grid) {
+    surf.style.display = 'grid';
+    const cols = soKit.pads.length <= 8 ? 3 : soKit.pads.length <= 12 ? 3 : 4;
+    surf.style.gridTemplateColumns = 'repeat(' + cols + ',1fr)';
+    surf.style.gap = '8px';
+  } else {
+    surf.style.display = 'block';
+  }
+  let extraRow = 0;
+  for (const pad of soKit.pads) {
+    const el = document.createElement('div');
+    el.dataset.kitPad = pad.id;
+    el.className = 'so-kit-pad';
+    el.style.background = 'linear-gradient(160deg,' + pad.color + '33,' + pad.color + '14)';
+    el.style.borderColor = pad.color + '66';
+    el.innerHTML = '<span class="text-sm font-bold mono" style="color:' + pad.color + '">' + pad.name + '</span>' +
+      '<span class="text-[10px] mono text-zinc-500">' + soKitPadSoundLabel(pad) + '</span>' +
+      (soKitEdit ? '<span class="text-[10px] text-zinc-400">tap to edit</span>' : '');
+    if (!grid) {
+      const drumId = pad.sound.startsWith('drum:') ? pad.sound.slice(5) : null;
+      const pos = drumId && SO_KIT_POS[drumId];
+      el.style.position = 'absolute';
+      if (pos) {
+        el.style.left = pos[0] + '%'; el.style.top = pos[1] + '%';
+        el.style.width = pos[2] + '%'; el.style.height = pos[3] + '%';
+        if (pos[4]) el.classList.add('so-kit-cym');
+      } else {
+        el.style.left = (2 + (extraRow % 4) * 24) + '%';
+        el.style.top = (88 + Math.floor(extraRow / 4) * 11) + '%';
+        el.style.width = '22%'; el.style.height = '11%';
+        extraRow++;
+      }
+    } else if (pad.size === 'L') {
+      el.style.gridColumn = 'span 2';
+    }
+    el.addEventListener('pointerdown', e => {
+      e.preventDefault();
+      try { el.setPointerCapture(e.pointerId); } catch (err) {}
+      if (soKitEdit) { soKitEditId = pad.id; soKitEditorRender(); soKitRender(); return; }
+      const r = el.getBoundingClientRect();
+      const dx = (e.clientX - (r.left + r.width / 2)) / (r.width / 2);
+      const dy = (e.clientY - (r.top + r.height / 2)) / (r.height / 2);
+      const dist = Math.min(1, Math.sqrt(dx * dx + dy * dy));
+      let vel = 1 - dist * 0.45; // center hits harder
+      if (e.width && e.width > 1) vel = soClamp(vel * (0.7 + Math.min(30, e.width) / 50), 0.1, 1);
+      soKitHit(pad, vel);
+    });
+    surf.appendChild(el);
+  }
+  soKitEditorRender();
+}
+function soKitEditorRender() {
+  const ed = $('#soKitEditor');
+  if (!ed) return;
+  const pad = soKit.pads.find(p => p.id === soKitEditId);
+  if (!soKitEdit || !pad) { ed.classList.add('hidden'); ed.classList.remove('flex'); return; }
+  ed.classList.remove('hidden'); ed.classList.add('flex');
+  ed.style.display = 'flex';
+  const drumOpts = SO_DRUM_IDS().map(id => {
+    const d = trackDefs.find(t => t.id === id);
+    return '<option value="drum:' + id + '"' + (pad.sound === 'drum:' + id ? ' selected' : '') + '>' + (d ? d.name : id) + '</option>';
+  }).join('');
+  const sampleOpts = (typeof soSamples !== 'undefined' ? soSamples : []).filter(s => s.buffer).map(s =>
+    '<option value="sample:' + s.id + '"' + (pad.sound === 'sample:' + s.id ? ' selected' : '') + '>' + s.name + '</option>').join('');
+  ed.innerHTML =
+    '<input id="soKitEdName" value="' + pad.name.replace(/"/g, '&quot;') + '" class="h-8 px-2 w-24 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
+    '<select id="soKitEdSound" class="h-8 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' + drumOpts + sampleOpts + '</select>' +
+    '<select id="soKitEdSize" class="h-8 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
+      ['S', 'M', 'L'].map(s => '<option' + (pad.size === s ? ' selected' : '') + '>' + s + '</option>').join('') + '</select>' +
+    SO_KIT_COLORS.map(c => '<button data-kit-color="' + c + '" class="w-6 h-6 rounded-full border ' +
+      (pad.color === c ? 'border-white' : 'border-zinc-700') + '" style="background:' + c + '"></button>').join('') +
+    '<button id="soKitEdTest" class="h-8 px-3 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">Test</button>' +
+    '<button id="soKitEdDelete" class="h-8 px-3 rounded-lg bg-red-950 border border-red-900 text-red-300 text-xs">Delete pad</button>';
+  $('#soKitEdName').onchange = e => { pad.name = e.target.value || pad.name; soKitPersist(); soKitRender(); };
+  $('#soKitEdSound').onchange = e => { pad.sound = e.target.value; soKitPersist(); soKitRender(); soKitHit(pad, 0.9); };
+  $('#soKitEdSize').onchange = e => { pad.size = e.target.value; soKitPersist(); soKitRender(); };
+  ed.querySelectorAll('[data-kit-color]').forEach(b => b.onclick = () => { pad.color = b.dataset.kitColor; soKitPersist(); soKitRender(); });
+  $('#soKitEdTest').onclick = () => soKitHit(pad, 0.9);
+  $('#soKitEdDelete').onclick = () => {
+    soKit.pads = soKit.pads.filter(p => p.id !== pad.id);
+    soKitEditId = null; soKitPersist(); soKitRender();
+  };
+}
+SO.kit = {
+  pads: () => JSON.parse(JSON.stringify(soKit.pads)),
+  hit: (id, vel) => { const p = soKit.pads.find(x => x.id === id); return p ? soKitHit(p, vel) : Promise.resolve(false); },
+  hitLog: () => soKitHitLog.slice(),
+  loop: () => JSON.parse(JSON.stringify({ layers: soKitLoop.layers, recording: soKitLoop.recording })),
+  record: soKitLoopRecord,
+  stopRecord: soKitLoopStopRecord,
+  undoLayer: () => { soKitLoop.layers.pop(); soKitLoopUi(); },
+  clearLoop: () => { soKitLoop.layers = []; soKitLoopUi(); },
+  writePattern: soKitLoopWritePattern,
+  setBars: n => { soKit.bars = n; soKitPersist(); },
+  setQuantize: q => { soKit.quantize = q; soKitPersist(); },
+  addPad: () => $('#soKitAdd') && $('#soKitAdd').click(),
+  state: () => JSON.parse(JSON.stringify(soKit)),
+};
+
 /* ================= Init ================= */
 soBuildSamplePanel();
 soBuildPianoControls();
@@ -8062,6 +8470,7 @@ soBuildStayInKey();
 soBuildAutoTune();
 soBuildAmbient();
 soBuildFretboard();
+soBuildKit();
 soBuildDj();
 soBuildVocalBooth();
 soBuildProjects();
