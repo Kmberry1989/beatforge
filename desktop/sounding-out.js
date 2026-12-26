@@ -1637,7 +1637,7 @@ async function soLhPlay(rawIdx) {
   if (note < 0) return rawIdx;
   soLhLastNote = note;
   await initAudio();
-  if (audioCtx) playSynthNote(currentPianoTrack, note, audioCtx.currentTime, 0.9, 2);
+  if (audioCtx) playSynthNote(currentPianoTrack, note, audioCtx.currentTime, soDynVel(0.9), 2);
   const el = document.querySelector('#soLhKeys [data-note="' + note + '"]');
   if (el) { el.classList.add('so-lh-hit'); setTimeout(() => el.classList.remove('so-lh-hit'), 180); }
   return note;
@@ -3422,7 +3422,7 @@ function soBuildTheremin() {
     const { midi, freq, vol } = soThereminFreq(p.x, p.y, snap);
     const t = audioCtx.currentTime;
     soThNodes.o.frequency.setTargetAtTime(freq, t, 0.03);
-    soThNodes.g.gain.setTargetAtTime(vol, t, 0.05);
+    soThNodes.g.gain.setTargetAtTime(vol * soDynFactor(), t, 0.05);
     dot.style.left = (p.x * 100) + '%';
     dot.style.top = (p.y * 100) + '%';
     $('#soThNote').textContent = soPlayNoteName(Math.round(midi));
@@ -4802,6 +4802,7 @@ function soHoleDraw() { soFretDraw(); }
 function soFretPluckString(si, vel) {
   const p = soFretPitches()[si];
   if (p === null) return false;
+  vel = soDynVel(vel);
   soPluck(p, vel, si);
   soHoleVibe[si] = vel;
   soFretRing[si] = performance.now();
@@ -8095,6 +8096,7 @@ async function soKitHit(pad, vel, when) {
     await new Promise(r => setTimeout(r, 20));
   }
   const time = when || audioCtx.currentTime;
+  if (!when) vel = soDynVel(vel == null ? 0.9 : vel); // live hits only; loop playback keeps recorded velocity
   vel = soClamp(vel == null ? 0.9 : vel, 0.05, 1);
   // choke: closed hat stops a ringing open-hat sample (and vice versa)
   const chokePairs = { chat: 'ohat', ohat: 'chat' };
@@ -8727,6 +8729,278 @@ SO.band = {
   intensity: soBandIntensity,
 };
 
+/* ================= Settings — dynamics, display, layout =================
+   Kyle, Dec 26 2026: mobile-friendly dynamics (Off / 25 / 50 / 75 / 100%
+   velocity, desktop too), a Settings specificity switch to the fine
+   version, and display options so the player can enable/disable, move,
+   and resize DAW features to keep only what they use within reach.
+
+   Dynamics semantics (player-facing, exact):
+   - Off: natural touch velocity passes unchanged (the old behavior,
+     and the default — existing projects/settings untouched).
+   - 25/50/75/100: every played hit sounds at exactly that velocity,
+     whatever the touch strength — predictable on a phone screen.
+   - Specific mode (Settings): fine slider 1-100% plus a touch curve.
+     Fixed = exact slider velocity; Linear/Soft/Hard shape the natural
+     touch velocity, capped at the slider value.
+   Applies to played input only: drum kit pads, fretboard strum/pick,
+   Little Hands keys, theremin (as a volume ceiling factor so sideways
+   expression still works). Sequencer/piano playback, studio band,
+   auto-play, and loop playback keep their stored velocities. */
+let soSettings = {
+  dynMode: 'simple',        // 'simple' | 'specific'
+  dynStep: 0,               // 0 = Off, else 25/50/75/100
+  dynFine: 80,              // 1-100
+  dynCurve: 'fixed',        // 'fixed' | 'linear' | 'soft' | 'hard'
+  layout: { order: [], hidden: [], sizes: {} },
+};
+try {
+  const saved = JSON.parse(localStorage.getItem('so-settings') || 'null');
+  if (saved && typeof saved === 'object') {
+    soSettings = Object.assign(soSettings, saved);
+    soSettings.layout = Object.assign({ order: [], hidden: [], sizes: {} }, saved.layout || {});
+  }
+} catch (e) {}
+function soSettingsPersist() {
+  try { localStorage.setItem('so-settings', JSON.stringify(soSettings)); } catch (e) {}
+}
+function soDynVel(natural) {
+  const n = soClamp(natural == null ? 0.9 : natural, 0.01, 1);
+  if (soSettings.dynMode === 'specific') {
+    const cap = soClamp(soSettings.dynFine, 1, 100) / 100;
+    if (soSettings.dynCurve === 'linear') return Math.max(0.01, n * cap);
+    if (soSettings.dynCurve === 'soft') return Math.max(0.01, Math.sqrt(n) * cap);
+    if (soSettings.dynCurve === 'hard') return Math.max(0.01, n * n * cap);
+    return cap;
+  }
+  if (!soSettings.dynStep) return n; // Off: natural
+  return soSettings.dynStep / 100;
+}
+/* Ceiling factor for continuous expression (theremin volume). */
+function soDynFactor() {
+  if (soSettings.dynMode === 'specific') return soClamp(soSettings.dynFine, 1, 100) / 100;
+  return soSettings.dynStep ? soSettings.dynStep / 100 : 1;
+}
+function soDynLabel() {
+  if (soSettings.dynMode === 'specific') return 'Vel ' + soSettings.dynFine + '%';
+  return soSettings.dynStep ? 'Vel ' + soSettings.dynStep + '%' : 'Vel Off';
+}
+SO.dynamics = {
+  vel: soDynVel,
+  factor: soDynFactor,
+  state: () => JSON.parse(JSON.stringify(soSettings)),
+  set: patch => { Object.assign(soSettings, patch); soSettingsPersist(); soSettingsRender(); },
+};
+
+/* ---- Layout: enable/disable, move, resize tabs ---- */
+const SO_TAB_LABELS = {
+  project: 'Project', seq: 'Sequencer', piano: 'Piano Roll', mixer: 'Mixer',
+  plugins: 'Plugins', jam: 'Jam', play: 'Play', fret: 'Fretboard',
+  dj: 'DJ', vocal: 'Vocal', kit: 'Kit', band: 'Band',
+};
+function soTabButtons() {
+  return [...document.querySelectorAll('header nav .tab-btn[data-tab]')];
+}
+function soLayoutApply() {
+  const nav = document.querySelector('header nav');
+  const btns = soTabButtons();
+  if (!nav || !btns.length) return;
+  const known = btns.map(b => b.dataset.tab);
+  // Order: saved order first (known tabs only), then any new tabs in DOM order.
+  const order = (soSettings.layout.order || []).filter(t => known.includes(t));
+  known.forEach(t => { if (!order.includes(t)) order.push(t); });
+  order.forEach(t => {
+    const b = btns.find(x => x.dataset.tab === t);
+    if (b) nav.appendChild(b);
+  });
+  const hidden = new Set(soSettings.layout.hidden || []);
+  // Never hide everything: if the saved set covers all tabs, show all.
+  if (known.every(t => hidden.has(t))) hidden.clear();
+  btns.forEach(b => { b.style.display = hidden.has(b.dataset.tab) ? 'none' : ''; });
+  // Resize: per-tab content scale S/M/L via CSS zoom on the panel.
+  const zoom = { S: '0.85', M: '', L: '1.15' };
+  Object.entries(soSettings.layout.sizes || {}).forEach(([tab, size]) => {
+    const panel = document.getElementById('tab-' + tab);
+    if (panel) panel.style.zoom = zoom[size] || '';
+  });
+  // If the active tab just got hidden, switch to the first visible tab.
+  const active = btns.find(b => b.classList.contains('active'));
+  if (active && hidden.has(active.dataset.tab)) {
+    const first = order.map(t => btns.find(b => b.dataset.tab === t)).find(b => b && !hidden.has(b.dataset.tab));
+    if (first) first.click();
+  }
+}
+SO.layout = {
+  apply: soLayoutApply,
+  state: () => JSON.parse(JSON.stringify(soSettings.layout)),
+};
+
+/* ---- Settings panel ---- */
+function soSettingsRender() {
+  const chip = $('#soVelChip');
+  if (chip) chip.textContent = soDynLabel();
+  const body = $('#soSettingsBody');
+  if (!body) return;
+  const seg = (val, label, on) =>
+    '<button data-dyn-step="' + val + '" aria-pressed="' + on + '" style="flex:1;min-height:48px;border-radius:12px;font-size:15px;font-weight:600;' +
+    (on ? 'background:#059669;color:#fff;border:1px solid #059669' : 'background:#18181b;color:#d4d4d8;border:1px solid #27272a') + '">' + label + '</button>';
+  const modeBtn = (val, label) =>
+    '<button data-dyn-mode="' + val + '" aria-pressed="' + (soSettings.dynMode === val) + '" style="flex:1;min-height:44px;border-radius:12px;font-size:14px;font-weight:600;' +
+    (soSettings.dynMode === val ? 'background:#27272a;color:#fff;border:1px solid #3f3f46' : 'background:transparent;color:#a1a1aa;border:1px solid #27272a') + '">' + label + '</button>';
+  let dyn = '';
+  if (soSettings.dynMode === 'simple') {
+    dyn = '<div style="display:flex;gap:6px">' +
+      seg(0, 'Off', !soSettings.dynStep) +
+      [25, 50, 75, 100].map(v => seg(v, v + '%', soSettings.dynStep === v)).join('') +
+      '</div>';
+  } else {
+    dyn = '<div style="display:flex;align-items:center;gap:12px">' +
+      '<input id="soDynFine" type="range" min="1" max="100" value="' + soSettings.dynFine + '" style="flex:1;height:44px;accent-color:#059669">' +
+      '<span id="soDynFineVal" style="min-width:52px;text-align:right;font-size:16px;font-weight:600;color:#fff">' + soSettings.dynFine + '%</span></div>' +
+      '<div style="display:flex;gap:6px;margin-top:6px">' +
+      [['fixed', 'Fixed'], ['linear', 'Linear'], ['soft', 'Soft'], ['hard', 'Hard']].map(([v, l]) =>
+        '<button data-dyn-curve="' + v + '" aria-pressed="' + (soSettings.dynCurve === v) + '" style="flex:1;min-height:44px;border-radius:12px;font-size:14px;font-weight:600;' +
+        (soSettings.dynCurve === v ? 'background:#059669;color:#fff;border:1px solid #059669' : 'background:#18181b;color:#d4d4d8;border:1px solid #27272a') + '">' + l + '</button>').join('') +
+      '</div>';
+  }
+  const btns = soTabButtons();
+  const known = btns.map(b => b.dataset.tab);
+  const order = (soSettings.layout.order || []).filter(t => known.includes(t));
+  known.forEach(t => { if (!order.includes(t)) order.push(t); });
+  const hidden = new Set(soSettings.layout.hidden || []);
+  const sizes = soSettings.layout.sizes || {};
+  const sizeBtn = (tab, size) =>
+    '<button data-layout-size="' + tab + ':' + size + '" aria-pressed="' + ((sizes[tab] || 'M') === size) + '" style="min-width:40px;min-height:44px;border-radius:10px;font-size:13px;font-weight:600;' +
+    ((sizes[tab] || 'M') === size ? 'background:#27272a;color:#fff;border:1px solid #3f3f46' : 'background:transparent;color:#a1a1aa;border:1px solid #27272a') + '">' + size + '</button>';
+  const rows = order.map((tab, i) => {
+    const on = !hidden.has(tab);
+    return '<div style="display:flex;align-items:center;gap:6px;padding:6px 0;border-bottom:1px solid #18181b">' +
+      '<button data-layout-toggle="' + tab + '" aria-pressed="' + on + '" style="flex:1;min-height:48px;text-align:left;border-radius:12px;padding:0 14px;font-size:15px;font-weight:600;' +
+        (on ? 'background:#18181b;color:#fff;border:1px solid #27272a' : 'background:transparent;color:#52525b;border:1px solid #18181b') + '">' +
+        soEsc(SO_TAB_LABELS[tab] || tab) + (on ? '' : ' · Off') + '</button>' +
+      sizeBtn(tab, 'S') + sizeBtn(tab, 'M') + sizeBtn(tab, 'L') +
+      '<button data-layout-move="' + tab + ':-1" aria-label="Move up" ' + (i === 0 ? 'disabled ' : '') +
+        'style="min-width:44px;min-height:48px;border-radius:12px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:16px' + (i === 0 ? ';opacity:.3' : '') + '">↑</button>' +
+      '<button data-layout-move="' + tab + ':1" aria-label="Move down" ' + (i === order.length - 1 ? 'disabled ' : '') +
+        'style="min-width:44px;min-height:48px;border-radius:12px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:16px' + (i === order.length - 1 ? ';opacity:.3' : '') + '">↓</button>' +
+      '</div>';
+  }).join('');
+  body.innerHTML =
+    '<div style="font-size:12px;font-weight:700;letter-spacing:.08em;color:#71717a;text-transform:uppercase;margin-bottom:8px">Dynamics</div>' +
+    '<div style="display:flex;gap:6px;margin-bottom:8px">' + modeBtn('simple', 'Simple') + modeBtn('specific', 'Specific') + '</div>' +
+    dyn +
+    '<div style="font-size:12px;font-weight:700;letter-spacing:.08em;color:#71717a;text-transform:uppercase;margin:20px 0 4px">Display</div>' +
+    rows +
+    '<button id="soLayoutReset" style="width:100%;min-height:48px;margin-top:16px;border-radius:12px;background:transparent;color:#f87171;border:1px solid #3f1d1d;font-size:15px;font-weight:600">Reset layout</button>';
+  body.querySelectorAll('[data-dyn-step]').forEach(b => b.onclick = () => {
+    soSettings.dynStep = Number(b.dataset.dynStep);
+    soSettingsPersist(); soSettingsRender();
+  });
+  body.querySelectorAll('[data-dyn-mode]').forEach(b => b.onclick = () => {
+    soSettings.dynMode = b.dataset.dynMode;
+    if (soSettings.dynMode === 'specific' && soSettings.dynStep) soSettings.dynFine = soSettings.dynStep;
+    soSettingsPersist(); soSettingsRender();
+  });
+  const fine = $('#soDynFine');
+  if (fine) fine.oninput = () => {
+    soSettings.dynFine = Number(fine.value);
+    const v = $('#soDynFineVal'); if (v) v.textContent = soSettings.dynFine + '%';
+    const chip2 = $('#soVelChip'); if (chip2) chip2.textContent = soDynLabel();
+    soSettingsPersist();
+  };
+  body.querySelectorAll('[data-dyn-curve]').forEach(b => b.onclick = () => {
+    soSettings.dynCurve = b.dataset.dynCurve;
+    soSettingsPersist(); soSettingsRender();
+  });
+  body.querySelectorAll('[data-layout-toggle]').forEach(b => b.onclick = () => {
+    const tab = b.dataset.layoutToggle;
+    const set = new Set(soSettings.layout.hidden || []);
+    if (set.has(tab)) set.delete(tab);
+    else {
+      const visible = soTabButtons().filter(x => !set.has(x.dataset.tab)).length;
+      if (visible <= 1) { toast('Keep at least one tab'); return; }
+      set.add(tab);
+    }
+    soSettings.layout.hidden = [...set];
+    soSettingsPersist(); soLayoutApply(); soSettingsRender();
+  });
+  body.querySelectorAll('[data-layout-move]').forEach(b => b.onclick = () => {
+    const [tab, dir] = b.dataset.layoutMove.split(':');
+    const known2 = soTabButtons().map(x => x.dataset.tab);
+    const ord = (soSettings.layout.order || []).filter(t => known2.includes(t));
+    known2.forEach(t => { if (!ord.includes(t)) ord.push(t); });
+    const i = ord.indexOf(tab), j = i + Number(dir);
+    if (j < 0 || j >= ord.length) return;
+    [ord[i], ord[j]] = [ord[j], ord[i]];
+    soSettings.layout.order = ord;
+    soSettingsPersist(); soLayoutApply(); soSettingsRender();
+  });
+  body.querySelectorAll('[data-layout-size]').forEach(b => b.onclick = () => {
+    const [tab, size] = b.dataset.layoutSize.split(':');
+    soSettings.layout.sizes = soSettings.layout.sizes || {};
+    soSettings.layout.sizes[tab] = size;
+    soSettingsPersist(); soLayoutApply(); soSettingsRender();
+  });
+  const reset = $('#soLayoutReset');
+  if (reset) reset.onclick = () => {
+    soSettings.layout = { order: [], hidden: [], sizes: {} };
+    document.querySelectorAll('.tab-panel').forEach(p => { p.style.zoom = ''; });
+    soSettingsPersist(); soLayoutApply(); soSettingsRender();
+    toast('Layout reset');
+  };
+}
+function soBuildSettings() {
+  if ($('#soSettingsBtn')) { soLayoutApply(); soSettingsRender(); return; }
+  const themeBtn = $('#themeToggle');
+  const gear = document.createElement('button');
+  gear.id = 'soSettingsBtn';
+  gear.style.cssText = 'width:48px;height:48px;display:grid;place-items:center;border-radius:14px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;box-shadow:0 4px 16px rgba(0,0,0,.5)';
+  gear.title = 'Settings';
+  gear.setAttribute('aria-label', 'Settings');
+  gear.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>';
+  const chip = document.createElement('button');
+  chip.id = 'soVelChip';
+  chip.style.cssText = 'height:48px;padding:0 14px;border-radius:14px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:14px;font-weight:600;box-shadow:0 4px 16px rgba(0,0,0,.5)';
+  chip.title = 'Dynamics';
+  chip.textContent = soDynLabel();
+  // Floating bottom-left cluster: the header already overflows on phones,
+  // and dynamics/settings need to stay one-thumb reachable while playing.
+  const cluster = document.createElement('div');
+  cluster.id = 'soSettingsCluster';
+  cluster.style.cssText = 'position:fixed;left:12px;bottom:calc(12px + env(safe-area-inset-bottom));z-index:80;display:flex;gap:8px';
+  cluster.appendChild(gear);
+  cluster.appendChild(chip);
+  document.body.appendChild(cluster);
+  const overlay = document.createElement('div');
+  overlay.id = 'soSettingsOverlay';
+  overlay.style.cssText = 'position:fixed;inset:0;z-index:90;background:rgba(0,0,0,.6);display:none;align-items:flex-end;justify-content:center';
+  overlay.innerHTML =
+    '<div id="soSettingsSheet" role="dialog" aria-label="Settings" style="background:#09090b;border:1px solid #27272a;border-bottom:none;border-radius:20px 20px 0 0;width:100%;max-width:560px;max-height:88dvh;display:flex;flex-direction:column">' +
+      '<div style="display:flex;align-items:center;gap:8px;padding:14px 16px 8px">' +
+        '<div style="font-size:17px;font-weight:700;color:#fff;flex:1">Settings</div>' +
+        '<button id="soSettingsClose" aria-label="Close settings" style="min-width:48px;min-height:48px;border-radius:12px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:18px">✕</button>' +
+      '</div>' +
+      '<div id="soSettingsBody" style="overflow-y:auto;padding:8px 16px 24px;-webkit-overflow-scrolling:touch"></div>' +
+    '</div>';
+  document.body.appendChild(overlay);
+  const open = () => {
+    overlay.style.display = 'flex';
+    const sheet = overlay.querySelector('#soSettingsSheet');
+    if (window.innerWidth > 640) { overlay.style.alignItems = 'center'; sheet.style.borderRadius = '20px'; sheet.style.borderBottom = '1px solid #27272a'; }
+    else { overlay.style.alignItems = 'flex-end'; sheet.style.borderRadius = '20px 20px 0 0'; sheet.style.borderBottom = 'none'; }
+    soSettingsRender();
+  };
+  const close = () => { overlay.style.display = 'none'; };
+  gear.onclick = open;
+  chip.onclick = open;
+  overlay.addEventListener('click', e => { if (e.target === overlay) close(); });
+  overlay.querySelector('#soSettingsClose').onclick = close;
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') close(); });
+  soLayoutApply();
+  soSettingsRender();
+}
+SO.settings = { open: () => { const o = $('#soSettingsOverlay'); if (o) { o.style.display = 'flex'; soSettingsRender(); } } };
+
 /* ================= Init ================= */
 soBuildSamplePanel();
 soBuildPianoControls();
@@ -8747,6 +9021,7 @@ soBuildProjects();
 soBuildLittleHands();
 soBuildTapTempo();
 soBuildScope();
+soBuildSettings();
 renderSampleList();
 soJamInit();
 soLoadSharedHash();
