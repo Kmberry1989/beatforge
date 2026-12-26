@@ -638,7 +638,8 @@ async function soSaveExtension() {
   const tx = db.transaction('projects', 'readwrite');
   tx.objectStore('projects').put({ meta, instBuffers: ser, voices: Object.assign({}, soTrackVoices), bend: (typeof soBendSerialize === 'function') ? soBendSerialize() : {},
     play: (typeof soPlaySerialize === 'function') ? soPlaySerialize() : null,
-    boards: (typeof soBoardsSerialize === 'function') ? soBoardsSerialize() : {} }, 'autosave-so');
+    boards: (typeof soBoardsSerialize === 'function') ? soBoardsSerialize() : {},
+    timeline: (typeof soTlSerialize === 'function') ? soTlSerialize() : null }, 'autosave-so');
 }
 async function soLoadExtension() {
   const db = await dbPromise;
@@ -674,6 +675,7 @@ async function soLoadExtension() {
   if (typeof soBendLoad === 'function') soBendLoad(data.bend); // absent in old projects = empty curves
   if (typeof soPlayLoad === 'function') soPlayLoad(data.play);
   if (typeof soBoardsLoad === 'function') soBoardsLoad(data.boards);
+  if (typeof soTlLoad === 'function') soTlLoad(data.timeline);
   renderSampleList();
 }
 
@@ -7475,6 +7477,7 @@ async function soProjCapture() {
       ambient: Object.assign({}, soAmbient, { on: false }),
       fret: Object.assign({}, soFret), dj: JSON.parse(JSON.stringify(soDjSettings)), band: JSON.parse(JSON.stringify(soBand)),
       tune: Object.assign({}, soTune), mixer,
+      timeline: soTlSerialize(),
       projectClips: JSON.parse(JSON.stringify(projectClips)),
       arrangement: JSON.parse(JSON.stringify(arrangement)),
     },
@@ -7593,6 +7596,7 @@ async function soProjApply(data) {
   if (extra.band) { for (const k in soBand) if (extra.band[k]) Object.assign(soBand[k], extra.band[k]); soBandPersist(); if (typeof soBandRender === 'function') soBandRender(); }
   if (extra.dj) { soDjSettings = extra.dj; try { localStorage.setItem('so-dj', JSON.stringify(soDjSettings)); } catch (e) {} }
   if (extra.tune) { Object.assign(soTune, extra.tune); try { localStorage.setItem('so-autotune', JSON.stringify(soTune)); } catch (e) {} }
+  soTlLoad(extra.timeline || null);
   projectClips = extra.projectClips || {};
   arrangement = extra.arrangement || [];
   /* samples + voices + bend/play/boards */
@@ -7657,7 +7661,7 @@ function soProjHash() {
     return JSON.stringify({
       bpm, swing, pattern, sounds, pianoPattern, timeSig, patternLengthBars,
       offbeat, sections, key: soKeyRoot, scale: $('#scale') ? $('#scale').value : '',
-      voices: soTrackVoices, bend: soBendSerialize(), play: soPlaySerialize(), boards: soBoardsSerialize(),
+      voices: soTrackVoices, bend: soBendSerialize(), play: soPlaySerialize(), boards: soBoardsSerialize(), timeline: soTlSerialize(),
       samples: soSamples.map(s => [s.id, s.kind, s.target]),
       custom: Object.keys(customBuffers), inst: Object.keys(soInstBuffers),
       booth: { layers: soVb.layers.map(l => [l.id, l.kind, l.comp, l.takes.map(t => t.id), l.mute, l.solo, l.vol, l.pan, l.preset]),
@@ -8729,6 +8733,774 @@ SO.band = {
   intensity: soBandIntensity,
 };
 
+/* ================= 16. Pan lane, song scrub, segments, follow, loop =================
+   Kyle, Dec 26 2026: a pan curve for sequencer steps + piano notes behind
+   a toggle (off by default, so it never gets used by accident), scrub
+   across the song, segment times, per-instrument waveforms, playhead
+   follow (smooth or page), and a selectable loop region for editing.
+
+   Pan: one curve per track (drums + synths), drawn in a lane like Bend.
+   Playback rides a dedicated StereoPanner inserted after each track's
+   mixer pan, automated per scheduled step. Toggle off = lane hidden,
+   automation cancelled, node centered — playback exactly as before.
+   Waveforms: real envelope peaks computed from the arrangement clips'
+   pattern/note velocities (or the live pattern when the song is empty),
+   one lane per instrument row. Not decorative. */
+let soTl = {
+  panOn: false,
+  pan: {},                 // trackId -> [{s: step, v: -1..1}] sorted
+  loopOn: false,
+  loopStart: 0,
+  loopEnd: 16,             // steps, end exclusive
+  follow: 'smooth',        // 'smooth' | 'page' | 'off'
+};
+try {
+  const f = localStorage.getItem('so-follow');
+  if (f === 'smooth' || f === 'page' || f === 'off') soTl.follow = f;
+} catch (e) {}
+let soPanNodes = {};       // trackId -> StereoPannerNode (curve pan, after mixer pan)
+let soPanSeqTrack = 'kick';
+let soTlScrubbing = false;
+let soTlLastPreviewStep = -1;
+
+function soTlSerialize() {
+  const pan = {};
+  for (const id in soTl.pan) if (soTl.pan[id] && soTl.pan[id].length)
+    pan[id] = soTl.pan[id].map(p => ({ s: p.s, v: p.v }));
+  return { panOn: !!soTl.panOn, pan, loopOn: !!soTl.loopOn,
+    loopStart: soTl.loopStart, loopEnd: soTl.loopEnd, follow: soTl.follow };
+}
+function soTlLoad(data) {
+  soTl.pan = {}; soTl.panOn = false; soTl.loopOn = false;
+  soTl.loopStart = 0; soTl.loopEnd = 16;
+  if (data && typeof data === 'object') {
+    soTl.panOn = !!data.panOn;
+    if (data.pan && typeof data.pan === 'object') {
+      for (const id in data.pan) {
+        if (!Array.isArray(data.pan[id])) continue;
+        const pts = data.pan[id]
+          .filter(p => p && isFinite(p.s) && isFinite(p.v))
+          .map(p => ({ s: soClamp(+p.s, 0, 511), v: soClamp(+p.v, -1, 1) }))
+          .sort((a, b) => a.s - b.s);
+        if (pts.length) soTl.pan[id] = pts;
+      }
+    }
+    soTl.loopOn = !!data.loopOn;
+    if (isFinite(data.loopStart)) soTl.loopStart = Math.max(0, Math.round(data.loopStart));
+    if (isFinite(data.loopEnd)) soTl.loopEnd = Math.max(soTl.loopStart + 1, Math.round(data.loopEnd));
+    if (data.follow === 'smooth' || data.follow === 'page' || data.follow === 'off')
+      soTl.follow = data.follow;
+  }
+  soTlPanApplyToggle();
+  soTlRefreshUi();
+}
+function soPanValueAt(trackId, step) {
+  const pts = soTl.pan[trackId];
+  if (!pts || !pts.length) return 0;
+  if (step <= pts[0].s) {
+    const d = pts[0].s - step;
+    return d >= 1 ? 0 : pts[0].v * (1 - d);
+  }
+  const last = pts[pts.length - 1];
+  if (step >= last.s) {
+    const d = step - last.s;
+    return d >= 1 ? 0 : last.v * (1 - d);
+  }
+  for (let i = 1; i < pts.length; i++) {
+    if (step <= pts[i].s) {
+      const a = pts[i - 1], b = pts[i];
+      const t = b.s === a.s ? 1 : (step - a.s) / (b.s - a.s);
+      return a.v + (b.v - a.v) * t;
+    }
+  }
+  return 0;
+}
+function soPanWrite(trackId, step, v) {
+  const pts = (soTl.pan[trackId] || []).filter(p => Math.abs(p.s - step) > 0.24);
+  pts.push({ s: Math.round(step * 4) / 4, v: Math.round(soClamp(v, -1, 1) * 100) / 100 });
+  pts.sort((a, b) => a.s - b.s);
+  soTl.pan[trackId] = pts;
+}
+function soPanReadout(v) {
+  if (v === null || v === undefined) return '';
+  if (Math.abs(v) < 0.02) return 'C';
+  return (v < 0 ? 'L' : 'R') + Math.round(Math.abs(v) * 100);
+}
+/* Curve-pan node per track, inserted mixer-pan -> curve-pan -> gain.
+   Re-inserted on every chain rebuild so pedalboards/plugins keep working. */
+function soPanEnsureNode(id) {
+  if (!audioCtx || !tracks[id] || !tracks[id].panner) return null;
+  let node = soPanNodes[id];
+  if (!node) {
+    node = audioCtx.createStereoPanner();
+    node.pan.value = 0;
+    soPanNodes[id] = node;
+  }
+  const t = tracks[id];
+  try { t.panner.disconnect(); } catch (e) {}
+  try { node.disconnect(); } catch (e) {}
+  t.panner.connect(node);
+  node.connect(t.gain);
+  return node;
+}
+const _soRebuildChainPan = rebuildTrackChain;
+rebuildTrackChain = function (id) {
+  _soRebuildChainPan(id);
+  soPanEnsureNode(id);
+};
+const _soInitAudioPan = initAudio;
+initAudio = async function () {
+  await _soInitAudioPan();
+  for (const id in tracks) soPanEnsureNode(id);
+  if (!soTl.panOn) soTlPanCenterAll();
+};
+function soTlPanCenterAll() {
+  if (!audioCtx) return;
+  for (const id in soPanNodes) {
+    const p = soPanNodes[id].pan;
+    try { p.cancelScheduledValues(audioCtx.currentTime); } catch (e) {}
+    p.setValueAtTime(0, audioCtx.currentTime);
+  }
+}
+function soTlPanApplyToggle() {
+  if (!soTl.panOn) soTlPanCenterAll();
+  soPanLaneRefresh();
+}
+/* Scheduler hook (outermost): loop-region jump + pan automation.
+   The host scheduler increments currentStep/globalStep right after
+   scheduleStep returns, so rewinding the counter here on the region's
+   last step makes the next scheduled step the region start. */
+const _soScheduleStepTl = scheduleStep;
+scheduleStep = function (step, time, mode) {
+  if (soTl.panOn && audioCtx) {
+    const curveStep = ((step % 128) + 128) % 128;
+    const secPerStep = 60 / bpm / 4;
+    for (const id in soTl.pan) {
+      const node = soPanNodes[id] || soPanEnsureNode(id);
+      if (!node) continue;
+      const v0 = soPanValueAt(id, curveStep);
+      const v1 = soPanValueAt(id, curveStep + 1);
+      node.pan.setValueAtTime(v0, time);
+      node.pan.linearRampToValueAtTime(v1, time + secPerStep);
+    }
+  }
+  _soScheduleStepTl(step, time, mode);
+  if (soTl.loopOn && soTl.loopEnd > soTl.loopStart && step === soTl.loopEnd - 1) {
+    if (mode === 'song') globalStep = soTl.loopStart - 1;
+    else if (soTl.loopEnd <= patternLengthBars * 16) currentStep = soTl.loopStart - 1;
+  }
+};
+/* ---------- song position / scrub ---------- */
+function soTlStepDur() { return 60 / bpm / 4; }
+function soTlSongSteps() {
+  let end = 0;
+  arrangement.forEach(a => { end = Math.max(end, a.startStep + (a.length || 0)); });
+  if (!end) end = patternLengthBars * 16;
+  return Math.max(16, end);
+}
+function soTlFmtTime(sec) {
+  sec = Math.max(0, sec || 0);
+  const m = Math.floor(sec / 60), s = sec - m * 60;
+  return m + ':' + (s < 10 ? '0' : '') + s.toFixed(1);
+}
+function soTlPosStep() { return playMode === 'song' ? globalStep : currentStep; }
+function soTlSeek(step, preview) {
+  step = Math.max(0, Math.round(step));
+  if (playMode === 'song') globalStep = step;
+  else currentStep = step % Math.max(16, patternLengthBars * 16);
+  const page = Math.min(Math.max(0, Math.floor(step / 16)),
+    Math.max(0, patternLengthBars - 1));
+  if (page !== patternPage) { patternPage = page; renderSequencer(); renderPiano(); }
+  soTlPanCenterAll();
+  if (isPlaying && audioCtx) nextNoteTime = audioCtx.currentTime + 0.05;
+  updatePlayhead();
+  soTlRefreshUi();
+  if (preview && audioCtx && step !== soTlLastPreviewStep) {
+    soTlLastPreviewStep = step;
+    try { scheduleStep(step, audioCtx.currentTime + 0.01, playMode); } catch (e) {}
+  }
+}
+function soTlSegments() {
+  return arrangement.slice().sort((a, b) => a.startStep - b.startStep).map(a => {
+    const c = projectClips[a.clipId];
+    const len = a.length || (c ? c.length : 0) || 0;
+    return { id: a.id, clipId: a.clipId, trackId: a.trackId,
+      name: c ? c.name : 'Clip', type: c ? c.type : '',
+      start: a.startStep, end: a.startStep + len, len,
+      startSec: a.startStep * soTlStepDur(),
+      endSec: (a.startStep + len) * soTlStepDur(),
+      durSec: len * soTlStepDur() };
+  });
+}
+/* Real envelope peaks per instrument row, from clip pattern/note
+   velocities. Falls back to the live pattern when the song is empty. */
+function soTlWaveData(rowId) {
+  const total = soTlSongSteps();
+  const peaks = new Float32Array(total);
+  const put = (step, amp, len) => {
+    for (let d = 0; d < Math.max(1, len || 1); d++) {
+      const s = step + d;
+      if (s < 0 || s >= total) continue;
+      const v = amp * (d === 0 ? 1 : Math.pow(0.55, d));
+      if (v > peaks[s]) peaks[s] = v;
+    }
+  };
+  if (arrangement.length) {
+    arrangement.forEach(a => {
+      const c = projectClips[a.clipId];
+      if (!c) return;
+      if (rowId === 'Drums' && c.type === 'seq') {
+        for (let i = 0; i < 15; i++) {
+          const row = c.data[i] || [];
+          for (let s = 0; s < row.length; s++)
+            if (row[s] > 0.01) put(a.startStep + s, row[s], 1);
+        }
+      } else if (c.type === 'piano') {
+        c.data.filter(p => p.track === rowId)
+          .forEach(p => put(a.startStep + p.step, p.vel || 0.8, p.len || 1));
+      }
+    });
+  } else if (rowId === 'Drums') {
+    for (let i = 0; i < 15; i++)
+      for (let s = 0; s < total; s++)
+        if (pattern[i] && pattern[i][s] > 0.01) put(s, pattern[i][s], 1);
+  } else {
+    pianoPattern.filter(p => p.track === rowId)
+      .forEach(p => put(p.step, p.vel || 0.8, p.len || 1));
+  }
+  return peaks;
+}
+/* ---------- pan lanes (piano + sequencer) ---------- */
+let soPanPianoLane = null, soPanSeqLane = null;
+function soPanLaneMake(kind) {
+  const lane = document.createElement('div');
+  lane.id = kind === 'piano' ? 'soPanPianoLane' : 'soPanSeqLane';
+  lane.className = 'hidden border-t border-zinc-900 bg-zinc-950/70';
+  const drumOpts = trackDefs.map(t =>
+    '<option value="' + t.id + '"' + (t.id === soPanSeqTrack ? ' selected' : '') + '>' + t.name + '</option>').join('');
+  lane.innerHTML =
+    '<div class="flex items-stretch">' +
+      '<div class="so-pan-head shrink-0 border-r border-zinc-900 flex flex-col items-end justify-center pr-1.5 py-1 gap-0.5" style="width:' + (kind === 'piano' ? 64 : 84) + 'px;flex:0 0 ' + (kind === 'piano' ? 64 : 84) + 'px">' +
+        '<span class="text-[10px] uppercase tracking-wider text-cyan-400 font-semibold">Pan</span>' +
+        (kind === 'seq'
+          ? '<select class="so-pan-track h-6 max-w-[76px] rounded bg-zinc-900 border border-zinc-800 text-[10px]">' + drumOpts + '</select>'
+          : '') +
+        '<span class="so-pan-readout text-[10px] mono text-zinc-400"></span>' +
+      '</div>' +
+      '<div class="so-pan-view flex-1 min-w-0 overflow-hidden relative">' +
+        '<div class="so-pan-inner relative"><canvas class="so-pan-canvas" height="64" style="touch-action:none;cursor:crosshair;display:block"></canvas></div>' +
+      '</div>' +
+    '</div>';
+  const canvas = lane.querySelector('.so-pan-canvas');
+  const readout = lane.querySelector('.so-pan-readout');
+  const trackOf = () => kind === 'piano' ? currentPianoTrack : soPanSeqTrack;
+  const geom = () => {
+    if (kind === 'piano') return { w: Math.round(1280 * soPianoZoom), steps: 32, stepPx: 40 * soPianoZoom };
+    const view = lane.querySelector('.so-pan-view');
+    const w = Math.max(160, view ? view.clientWidth : 320);
+    return { w, steps: 16, stepPx: w / 16 };
+  };
+  const posOf = e => {
+    const rect = canvas.getBoundingClientRect();
+    const g = geom();
+    const x = e.clientX - rect.left, y = e.clientY - rect.top;
+    return { step: x / g.stepPx + patternPage * 16,
+      v: soClamp((32 - y) / 26, -1, 1) };
+  };
+  let drawing = null;
+  canvas.addEventListener('pointerdown', e => {
+    if (!soTl.panOn || (e.button !== undefined && e.button !== 0)) return;
+    e.preventDefault();
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+    const p = posOf(e);
+    drawing = { lastStep: p.step, lastV: p.v };
+    soPanWrite(trackOf(), p.step, p.v);
+    readout.textContent = soPanReadout(p.v);
+    draw();
+  });
+  canvas.addEventListener('pointermove', e => {
+    const p = posOf(e);
+    readout.textContent = soPanReadout(p.v);
+    if (!drawing || !soTl.panOn) return;
+    const from = drawing.lastStep, to = p.step;
+    const n = Math.max(1, Math.round(Math.abs(to - from) / 0.25));
+    for (let i = 1; i <= n; i++) {
+      const t = i / n;
+      soPanWrite(trackOf(), from + (to - from) * t, drawing.lastV + (p.v - drawing.lastV) * t);
+    }
+    drawing = { lastStep: p.step, lastV: p.v };
+    draw();
+  });
+  const end = () => { drawing = null; };
+  canvas.addEventListener('pointerup', end);
+  canvas.addEventListener('pointercancel', end);
+  canvas.addEventListener('pointerleave', () => { if (!drawing) readout.textContent = ''; });
+  canvas.addEventListener('dblclick', e => {
+    e.preventDefault();
+    delete soTl.pan[trackOf()];
+    soTlPanCenterAll();
+    draw();
+    toast('Pan cleared');
+  });
+  const sel = lane.querySelector('.so-pan-track');
+  if (sel) sel.onchange = () => { soPanSeqTrack = sel.value; draw(); };
+  function draw() {
+    const g = geom(), h = 64;
+    if (canvas.width !== g.w) canvas.width = g.w;
+    canvas.style.width = g.w + 'px';
+    const inner = lane.querySelector('.so-pan-inner');
+    if (inner) inner.style.width = g.w + 'px';
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, g.w, h);
+    const offset = patternPage * 16;
+    const yFor = v => 32 - v * 26;
+    ctx.strokeStyle = 'rgba(255,255,255,.07)';
+    ctx.lineWidth = 1;
+    for (let s = 0; s <= g.steps; s += 4) {
+      ctx.beginPath(); ctx.moveTo(s * g.stepPx + .5, 0); ctx.lineTo(s * g.stepPx + .5, h); ctx.stroke();
+    }
+    ctx.strokeStyle = 'rgba(255,255,255,.22)';
+    ctx.beginPath(); ctx.moveTo(0, yFor(0) + .5); ctx.lineTo(g.w, yFor(0) + .5); ctx.stroke();
+    ctx.fillStyle = 'rgba(161,161,170,.9)';
+    ctx.font = '9px monospace';
+    ctx.fillText('R', 3, 10);
+    ctx.fillText('L', 3, h - 3);
+    const track = trackOf();
+    if (!soTl.pan[track] || !soTl.pan[track].length) return;
+    ctx.beginPath();
+    let started = false;
+    for (let s = offset; s <= offset + g.steps; s += 0.25) {
+      const x = (s - offset) * g.stepPx, y = yFor(soPanValueAt(track, s));
+      if (!started) { ctx.moveTo(x, yFor(0)); ctx.lineTo(x, y); started = true; }
+      else ctx.lineTo(x, y);
+    }
+    ctx.lineTo(g.steps * g.stepPx, yFor(0));
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(34,211,238,.18)';
+    ctx.fill();
+    ctx.beginPath();
+    for (let s = offset; s <= offset + g.steps; s += 0.25) {
+      const x = (s - offset) * g.stepPx, y = yFor(soPanValueAt(track, s));
+      if (s === offset) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = '#22d3ee';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+    ctx.fillStyle = '#67e8f9';
+    soTl.pan[track].forEach(p => {
+      if (p.s < offset || p.s > offset + g.steps) return;
+      ctx.beginPath();
+      ctx.arc((p.s - offset) * g.stepPx, yFor(p.v), 2.5, 0, Math.PI * 2);
+      ctx.fill();
+    });
+  }
+  lane._soDraw = draw;
+  lane._soSync = () => {
+    if (kind !== 'piano') return;
+    const wrap = $('#pianoGridWrap'), inner = lane.querySelector('.so-pan-inner');
+    if (wrap && inner) inner.style.transform = 'translateX(' + (-wrap.scrollLeft) + 'px)';
+  };
+  return lane;
+}
+function soPanLaneRefresh() {
+  [soPanPianoLane, soPanSeqLane].forEach(lane => {
+    if (!lane) return;
+    lane.classList.toggle('hidden', !soTl.panOn);
+    if (soTl.panOn) { lane._soDraw(); lane._soSync(); }
+  });
+  const btn = $('#soPanToggle');
+  if (btn) {
+    btn.classList.toggle('so-on', soTl.panOn);
+    btn.setAttribute('aria-pressed', String(soTl.panOn));
+  }
+  $$('#soSelActions [data-so-pan]').forEach(b => {
+    b.style.display = soTl.panOn ? '' : 'none';
+  });
+}
+function soBuildPan() {
+  /* Toggle in the editing toolbar — a switch, not a tool. */
+  const bar = $('#soToolbar');
+  if (bar && !$('#soPanToggle')) {
+    const group = bar.querySelector('[role="toolbar"]');
+    if (group) {
+      const b = document.createElement('button');
+      b.id = 'soPanToggle';
+      b.title = 'Pan curve';
+      b.setAttribute('aria-pressed', 'false');
+      b.className = 'so-tool-btn relative h-8 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs flex items-center gap-1.5 transition';
+      b.innerHTML = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v18"/><path d="m8 7-4 5 4 5M16 7l4 5-4 5"/></svg><span>Pan</span>';
+      b.onclick = () => {
+        soTl.panOn = !soTl.panOn;
+        soTlPanApplyToggle();
+        toast(soTl.panOn ? 'Pan curve on' : 'Pan curve off');
+      };
+      group.appendChild(b);
+    }
+    /* Quick pan for the current selection: L / C / R. */
+    const sel = $('#soSelActions');
+    if (sel) {
+      [['-1', 'Pan L'], ['0', 'Pan C'], ['1', 'Pan R']].forEach(([v, label]) => {
+        const b = document.createElement('button');
+        b.dataset.soPan = v;
+        b.textContent = label;
+        b.className = 'h-8 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs';
+        b.style.display = 'none';
+        b.onclick = () => {
+          if (!soTl.panOn) return;
+          const val = +v, surface = soSelSurface();
+          if (surface === 'piano') {
+            soPianoSel.forEach(p => soPanWrite(currentPianoTrack, p.step, val));
+          } else if (surface === 'drums') {
+            soDrumSel.forEach(k => {
+              const [t, s] = k.split(':').map(Number);
+              soPanWrite(trackDefs[t].id, s, val);
+            });
+          } else return;
+          soPanLaneRefresh();
+          toast(label);
+        };
+        sel.appendChild(b);
+      });
+    }
+  }
+  /* Piano lane under the bend lane; sequencer lane under the grid. */
+  const wrap = $('#pianoGridWrap');
+  if (wrap && !$('#soPanPianoLane')) {
+    soPanPianoLane = soPanLaneMake('piano');
+    const bendLane = $('#soBendLane');
+    const anchor = bendLane || wrap.parentElement;
+    anchor.parentNode.insertBefore(soPanPianoLane, anchor.nextSibling);
+    wrap.addEventListener('scroll', () => soPanPianoLane && soPanPianoLane._soSync());
+  }
+  if (seqEl && !$('#soPanSeqLane')) {
+    soPanSeqLane = soPanLaneMake('seq');
+    seqEl.parentNode.insertBefore(soPanSeqLane, seqEl.nextSibling);
+  }
+  const trackSel = $('#pianoTrackSelect');
+  if (trackSel) trackSel.addEventListener('change', soPanLaneRefresh);
+  soPanLaneRefresh();
+}
+/* ---------- Project tab: scrub / segments / waveforms / loop / follow ---------- */
+const SO_TL_ROWS = ['Drums', 'synth', 'synth_bass', 'synth_pad', 'synth_pluck', 'synth_lead'];
+const SO_TL_ROW_COLORS = { Drums: '#fb7185', synth: '#34d399', synth_bass: '#4ade80',
+  synth_pad: '#818cf8', synth_pluck: '#22d3ee', synth_lead: '#facc15' };
+function soTlToggleBtn(id, label, on) {
+  return '<button id="' + id + '" aria-pressed="' + on + '" class="h-7 px-2.5 rounded-lg border text-xs font-medium transition ' +
+    (on ? 'bg-emerald-900/60 border-emerald-700/60 text-emerald-300'
+        : 'bg-zinc-900 border-zinc-800 text-zinc-400') + '">' + label + '</button>';
+}
+function soTlPaintToggle(btn, on) {
+  if (!btn) return;
+  btn.setAttribute('aria-pressed', String(!!on));
+  btn.className = 'h-7 px-2.5 rounded-lg border text-xs font-medium transition ' +
+    (on ? 'bg-emerald-900/60 border-emerald-700/60 text-emerald-300'
+        : 'bg-zinc-900 border-zinc-800 text-zinc-400');
+}
+function soBuildTimeline() {
+  soBuildPan();
+  const tab = $('#tab-project');
+  if (!tab || $('#soTlBar')) { soTlRefreshUi(); return; }
+  const bar = document.createElement('div');
+  bar.id = 'soTlBar';
+  bar.className = 'flex flex-wrap items-center gap-1.5 px-3 py-2 border-b border-zinc-900 bg-zinc-950/80';
+  bar.innerHTML =
+    '<span id="soTlTime" class="text-[11px] mono text-amber-400 min-w-[92px]">0:00.0 / 0:00.0</span>' +
+    '<input id="soTlScrub" type="range" min="0" max="64" step="1" value="0" aria-label="Scrub song" class="flex-1 min-w-[110px] accent-amber-500" style="touch-action:none">' +
+    '<span class="text-[10px] text-zinc-500 uppercase">Follow</span>' +
+    '<div class="flex rounded-lg overflow-hidden border border-zinc-800" role="group" aria-label="Playhead follow">' +
+      ['smooth', 'page', 'off'].map(m =>
+        '<button data-so-follow="' + m + '" class="h-7 px-2 text-[11px] ' +
+        (soTl.follow === m ? 'bg-zinc-700 text-white' : 'bg-zinc-900 text-zinc-400') + '">' +
+        (m === 'smooth' ? 'Smooth' : m === 'page' ? 'Page' : 'Off') + '</button>').join('') +
+    '</div>' +
+    soTlToggleBtn('soTlLoopBtn', 'Loop', soTl.loopOn) +
+    '<span id="soTlLoopInfo" class="text-[11px] mono text-zinc-400"></span>' +
+    '<button id="soTlLoopClear" class="h-7 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Clear loop</button>';
+  const head = tab.querySelector('.h-10');
+  if (head && head.parentNode) head.parentNode.insertBefore(bar, head.nextSibling);
+  else tab.prepend(bar);
+
+  const scrub = $('#soTlScrub');
+  scrub.addEventListener('pointerdown', () => { soTlScrubbing = true; soTlLastPreviewStep = -1; });
+  scrub.addEventListener('input', () => soTlSeek(+scrub.value, true));
+  const scrubEnd = () => { soTlScrubbing = false; };
+  scrub.addEventListener('pointerup', scrubEnd);
+  scrub.addEventListener('pointercancel', scrubEnd);
+  bar.querySelectorAll('[data-so-follow]').forEach(b => b.onclick = () => {
+    soTl.follow = b.dataset.soFollow;
+    try { localStorage.setItem('so-follow', soTl.follow); } catch (e) {}
+    soTlRefreshUi();
+  });
+  $('#soTlLoopBtn').onclick = () => {
+    soTl.loopOn = !soTl.loopOn;
+    if (soTl.loopOn && soTl.loopEnd <= soTl.loopStart) {
+      soTl.loopStart = Math.floor(soTlPosStep() / 16) * 16;
+      soTl.loopEnd = soTl.loopStart + 16;
+    }
+    soTlRefreshUi();
+    if (typeof renderProjectTimeline === 'function') renderProjectTimeline();
+  };
+  $('#soTlLoopClear').onclick = () => {
+    soTl.loopOn = false;
+    soTlRefreshUi();
+    if (typeof renderProjectTimeline === 'function') renderProjectTimeline();
+  };
+
+  /* Ruler: drag scrubs. Loop strip above clips: drag selects region. */
+  const ruler = $('#projectRuler');
+  if (ruler) {
+    ruler.style.touchAction = 'none';
+    ruler.style.cursor = 'ew-resize';
+    let scrubDrag = false;
+    const stepAt = e => {
+      const rect = ruler.getBoundingClientRect();
+      return Math.max(0, Math.floor((e.clientX - rect.left) / 5));
+    };
+    ruler.addEventListener('pointerdown', e => {
+      scrubDrag = true; soTlScrubbing = true; soTlLastPreviewStep = -1;
+      try { ruler.setPointerCapture(e.pointerId); } catch (err) {}
+      soTlSeek(stepAt(e), true);
+    });
+    ruler.addEventListener('pointermove', e => { if (scrubDrag) soTlSeek(stepAt(e), true); });
+    const end = () => { scrubDrag = false; soTlScrubbing = false; };
+    ruler.addEventListener('pointerup', end);
+    ruler.addEventListener('pointercancel', end);
+  }
+  const timeline = $('#projectTimeline');
+  if (timeline && !$('#soTlLoopStrip')) {
+    const strip = document.createElement('div');
+    strip.id = 'soTlLoopStrip';
+    strip.className = 'absolute left-0 z-10 h-5 bg-zinc-900/70 border-b border-zinc-900';
+    strip.style.top = '16px';
+    strip.style.touchAction = 'none';
+    strip.style.cursor = 'crosshair';
+    strip.innerHTML = '<div id="soTlLoopShade" class="absolute top-0 bottom-0 bg-amber-500/25 border-x border-amber-400" style="display:none"></div>' +
+      '<span class="absolute left-1 top-0.5 text-[9px] uppercase tracking-wider text-zinc-500 pointer-events-none">Loop</span>';
+    timeline.insertBefore(strip, timeline.firstChild);
+    let dragStart = null;
+    const stepAt = e => {
+      const rect = strip.getBoundingClientRect();
+      return Math.max(0, (e.clientX - rect.left) / 5);
+    };
+    const snap = (s, fine) => fine ? Math.round(s) : Math.round(s / 16) * 16;
+    strip.addEventListener('pointerdown', e => {
+      e.preventDefault();
+      try { strip.setPointerCapture(e.pointerId); } catch (err) {}
+      dragStart = snap(stepAt(e), e.shiftKey);
+      soTl.loopStart = dragStart;
+      soTl.loopEnd = dragStart + 16;
+      soTl.loopOn = true;
+      soTlRefreshUi();
+    });
+    strip.addEventListener('pointermove', e => {
+      if (dragStart === null) return;
+      const s = snap(stepAt(e), e.shiftKey);
+      soTl.loopStart = Math.min(dragStart, s);
+      soTl.loopEnd = Math.max(dragStart, s);
+      if (soTl.loopEnd <= soTl.loopStart) soTl.loopEnd = soTl.loopStart + (e.shiftKey ? 1 : 16);
+      soTl.loopOn = true;
+      soTlRefreshUi();
+    });
+    const end = () => {
+      if (dragStart !== null && typeof renderProjectTimeline === 'function') renderProjectTimeline();
+      dragStart = null;
+    };
+    strip.addEventListener('pointerup', end);
+    strip.addEventListener('pointercancel', end);
+  }
+  /* Segment list under the timeline. */
+  if (!$('#soTlSegments')) {
+    const seg = document.createElement('div');
+    seg.id = 'soTlSegments';
+    seg.className = 'border-t border-zinc-900 bg-zinc-950/80 px-3 py-2 flex flex-wrap gap-1.5 items-center max-h-[92px] overflow-auto';
+    if (bar.parentNode) bar.parentNode.insertBefore(seg, bar.nextSibling); else tab.appendChild(seg);
+  }
+  soTlRefreshUi();
+  setInterval(soTlTick, 50);
+}
+function soTlRefreshUi() {
+  const total = soTlSongSteps();
+  const pos = soTlPosStep();
+  const timeEl = $('#soTlTime');
+  if (timeEl) timeEl.textContent =
+    soTlFmtTime(pos * soTlStepDur()) + ' / ' + soTlFmtTime(total * soTlStepDur());
+  const scrub = $('#soTlScrub');
+  if (scrub) {
+    scrub.max = String(Math.max(0, total - 1));
+    if (!soTlScrubbing) scrub.value = String(Math.min(pos, total - 1));
+  }
+  $$('#soTlBar [data-so-follow]').forEach(b => {
+    const on = b.dataset.soFollow === soTl.follow;
+    b.className = 'h-7 px-2 text-[11px] ' + (on ? 'bg-zinc-700 text-white' : 'bg-zinc-900 text-zinc-400');
+  });
+  soTlPaintToggle($('#soTlLoopBtn'), soTl.loopOn);
+  const info = $('#soTlLoopInfo');
+  if (info) info.textContent = soTl.loopOn
+    ? 'Bar ' + (Math.floor(soTl.loopStart / 16) + 1) + '–' + Math.ceil(soTl.loopEnd / 16) +
+      ' · ' + soTlFmtTime(soTl.loopStart * soTlStepDur()) + '–' +
+      soTlFmtTime(soTl.loopEnd * soTlStepDur())
+    : '';
+  const shade = $('#soTlLoopShade');
+  if (shade) {
+    shade.style.display = soTl.loopOn ? 'block' : 'none';
+    shade.style.left = (soTl.loopStart * 5) + 'px';
+    shade.style.width = Math.max(5, (soTl.loopEnd - soTl.loopStart) * 5) + 'px';
+  }
+  const strip = $('#soTlLoopStrip');
+  if (strip) strip.style.width = Math.max(total * 5, 320) + 'px';
+}
+function soTlRenderSegments() {
+  const seg = $('#soTlSegments');
+  if (!seg) return;
+  const list = soTlSegments();
+  if (!list.length) {
+    seg.innerHTML = '<span class="text-[11px] text-zinc-500">No segments — save a clip to the song.</span>';
+    return;
+  }
+  seg.innerHTML = '<span class="text-[10px] uppercase tracking-wider text-zinc-500">Segments</span>' +
+    list.map((s, i) =>
+      '<button data-so-seg="' + i + '" class="h-7 px-2 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-[11px] mono">' +
+      soEsc(s.name) + ' · ' + soTlFmtTime(s.startSec) + '–' + soTlFmtTime(s.endSec) +
+      ' (' + soTlFmtTime(s.durSec) + ')</button>').join('');
+  seg.querySelectorAll('[data-so-seg]').forEach(b => b.onclick = () => {
+    const s = list[+b.dataset.soSeg];
+    if (s) soTlSeek(s.start, true);
+  });
+}
+/* Waveform canvases + segment times + loop shade, drawn after the host
+   renders clips. Ruler trimmed to the song length (+ tail). */
+const _soRenderProjectTimeline = renderProjectTimeline;
+renderProjectTimeline = function () {
+  _soRenderProjectTimeline();
+  const timeline = $('#projectTimeline'), clipLayer = $('#projectClipsLayer');
+  if (!timeline || !clipLayer) return;
+  const total = soTlSongSteps();
+  const width = Math.max(total * 5, 320);
+  const ruler = $('#projectRuler');
+  if (ruler) {
+    const ts = parseInt(($('#timeSig') || {}).value) || 4;
+    const bars = Math.ceil((total + 16) / (ts * 4));
+    ruler.innerHTML = '';
+    for (let b = 0; b < bars; b++) {
+      const t = document.createElement('div');
+      t.className = 'shrink-0 pl-1 border-l border-zinc-800 tracking-tighter';
+      t.style.width = (ts * 4 * 5) + 'px';
+      t.textContent = b + 1;
+      ruler.appendChild(t);
+    }
+    ruler.style.width = width + 'px';
+  }
+  clipLayer.style.width = width + 'px';
+  clipLayer.style.marginTop = '36px';
+  const headers = $('#projectTrackHeaders');
+  if (headers) headers.style.paddingTop = '36px';
+  /* loop shade across the lanes */
+  if (soTl.loopOn) {
+    const shade = document.createElement('div');
+    shade.className = 'absolute top-0 bottom-0 bg-amber-500/10 border-x border-amber-400/60 pointer-events-none';
+    shade.style.left = (soTl.loopStart * 5) + 'px';
+    shade.style.width = Math.max(5, (soTl.loopEnd - soTl.loopStart) * 5) + 'px';
+    clipLayer.appendChild(shade);
+  }
+  /* per-instrument waveform behind the clips */
+  SO_TL_ROWS.forEach((rowId, rowIdx) => {
+    const peaks = soTlWaveData(rowId);
+    const canvas = document.createElement('canvas');
+    canvas.className = 'so-tl-wave absolute pointer-events-none';
+    canvas.dataset.row = rowId;
+    canvas.width = width;
+    canvas.height = 40;
+    canvas.style.left = '0';
+    canvas.style.top = (rowIdx * 48 + 4) + 'px';
+    canvas.style.width = width + 'px';
+    canvas.style.height = '40px';
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = SO_TL_ROW_COLORS[rowId] || '#a1a1aa';
+    ctx.globalAlpha = 0.55;
+    for (let s = 0; s < total; s++) {
+      const amp = peaks[s] || 0;
+      if (amp <= 0.01) continue;
+      const h = Math.max(2, amp * 36);
+      ctx.fillRect(s * 5 + 0.5, 20 - h / 2, 4, h);
+    }
+    clipLayer.insertBefore(canvas, clipLayer.firstChild);
+  });
+  /* segment times on the clips themselves */
+  const segs = soTlSegments();
+  clipLayer.querySelectorAll(':scope > div').forEach((div, i) => {
+    const s = segs[i];
+    if (!s || div.querySelector('.so-tl-clip-time')) return;
+    const span = document.createElement('span');
+    span.className = 'so-tl-clip-time mono opacity-80 ml-1';
+    span.textContent = soTlFmtTime(s.startSec) + '–' + soTlFmtTime(s.endSec);
+    div.title = s.name + ' ' + soTlFmtTime(s.startSec) + '–' + soTlFmtTime(s.endSec) +
+      ' (' + soTlFmtTime(s.durSec) + ')';
+    const name = div.querySelector('span');
+    if (name) name.after(span); else div.appendChild(span);
+  });
+  soTlRenderSegments();
+  soTlRefreshUi();
+};
+/* Playhead position + follow scrolling. */
+let soTlLastPage = -1;
+function soTlTick() {
+  if (patternPage !== soTlLastPage) { soTlLastPage = patternPage; soPanLaneRefresh(); }
+  const pos = soTlPosStep();
+  const ph = $('#projectPlayhead');
+  if (ph) {
+    ph.style.display = 'block';
+    ph.style.left = (pos * 5) + 'px';
+  }
+  if (!soTlScrubbing) soTlRefreshUi();
+  if (!isPlaying || soTl.follow === 'off' || soTlScrubbing) return;
+  const timeline = $('#projectTimeline');
+  if (timeline && !$('#tab-project').classList.contains('hidden')) {
+    const x = pos * 5, viewW = timeline.clientWidth;
+    if (soTl.follow === 'smooth') {
+      const target = Math.max(0, x - viewW * 0.3);
+      if (Math.abs(timeline.scrollLeft - target) > 2) timeline.scrollLeft = target;
+    } else if (soTl.follow === 'page') {
+      if (x < timeline.scrollLeft || x > timeline.scrollLeft + viewW - 24)
+        timeline.scrollLeft = Math.max(0, x - 24);
+    }
+  }
+  const wrap = $('#pianoGridWrap');
+  if (wrap && !$('#tab-piano').classList.contains('hidden')) {
+    const rel = pos - patternPage * 16;
+    if (rel >= 0 && rel < 32) {
+      const x = rel * 40 * soPianoZoom, viewW = wrap.clientWidth;
+      if (soTl.follow === 'smooth') {
+        const target = Math.max(0, x - viewW * 0.3);
+        if (Math.abs(wrap.scrollLeft - target) > 2) wrap.scrollLeft = target;
+      } else if (soTl.follow === 'page') {
+        if (x < wrap.scrollLeft || x > wrap.scrollLeft + viewW - 40)
+          wrap.scrollLeft = Math.max(0, x - 40);
+      }
+    }
+  }
+}
+SO.timeline = {
+  state: () => JSON.parse(JSON.stringify(soTlSerialize())),
+  setPanOn: on => { soTl.panOn = !!on; soTlPanApplyToggle(); },
+  panValueAt: soPanValueAt,
+  writePan: (id, step, v) => { soPanWrite(id, step, v); soPanLaneRefresh(); },
+  panNodeValue: id => soPanNodes[id] ? soPanNodes[id].pan.value : null,
+  seek: step => soTlSeek(step, false),
+  pos: soTlPosStep,
+  songSteps: soTlSongSteps,
+  segments: soTlSegments,
+  waveData: rowId => Array.from(soTlWaveData(rowId)),
+  setLoop: (on, start, end) => {
+    soTl.loopOn = !!on;
+    if (isFinite(start)) soTl.loopStart = Math.max(0, Math.round(start));
+    if (isFinite(end)) soTl.loopEnd = Math.max(soTl.loopStart + 1, Math.round(end));
+    soTlRefreshUi();
+    renderProjectTimeline();
+  },
+  setFollow: mode => { soTl.follow = mode; soTlRefreshUi(); },
+  fmtTime: soTlFmtTime,
+};
+
 /* ================= Settings — dynamics, display, layout =================
    Kyle, Dec 26 2026: mobile-friendly dynamics (Off / 25 / 50 / 75 / 100%
    velocity, desktop too), a Settings specificity switch to the fine
@@ -9021,6 +9793,7 @@ soBuildProjects();
 soBuildLittleHands();
 soBuildTapTempo();
 soBuildScope();
+soBuildTimeline();
 soBuildSettings();
 renderSampleList();
 soJamInit();
