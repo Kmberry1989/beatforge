@@ -4126,6 +4126,584 @@ SO.setStayInKey = soSetStayInKey;
 SO.stayMapNote = soStayMapNote;
 SO.tuneCorrectionCents = soTuneCorrectionCents;
 SO.tuneLive = () => soTuneLive ? { lastCents: soTuneLive.lastCents, lastFreq: soTuneLive.lastFreq } : null;
+/* ================= 11. Ambient bed (Ambient Procedural Music Studio) =================
+   Borrowed: mood presets, chord-progression pad/bass/melody/air layers,
+   wandering melody walk, XY Bright/Space pad, density. Adapted: follows
+   Sounding Out key/scale/bpm instead of owning tempo/key; presets set
+   density/bright/space/progression/layers only. Skipped as duplicates:
+   its drums/roll (sequencer), per-track FX (pedalboard), theremin and
+   camera conductor (Play tab motion), loop bank/sections (sections),
+   hum loop (auto tune + mic takes), visualizer (master scope). */
+SO_SCALES['Lydian'] = [0, 2, 4, 6, 7, 9, 11];
+SO_SCALES['Mixolydian'] = [0, 2, 4, 5, 7, 9, 10];
+SO_SCALES['Harmonic Minor'] = [0, 2, 3, 5, 7, 8, 11];
+const SO_AMBIENT_PRESETS = [
+  { name: 'Drift', density: 0.42, bright: 0.55, space: 0.6, prog: [0, 4, 5, 3], layers: { pad: 1, melody: 1, bass: 1, air: 1 } },
+  { name: 'Tidepool', density: 0.36, bright: 0.42, space: 0.72, prog: [0, 5, 3, 4], layers: { pad: 1, melody: 1, bass: 1, air: 1 } },
+  { name: 'Canopy', density: 0.55, bright: 0.68, space: 0.48, prog: [0, 3, 6, 4], layers: { pad: 1, melody: 1, bass: 1, air: 0 } },
+  { name: 'Dusk Field', density: 0.34, bright: 0.5, space: 0.66, prog: [0, 4, 1, 5], layers: { pad: 1, melody: 1, bass: 1, air: 1 } },
+  { name: 'Still Water', density: 0.4, bright: 0.6, space: 0.58, prog: [0, 5, 4, 2], layers: { pad: 1, melody: 1, bass: 0, air: 1 } },
+  { name: 'Night Bloom', density: 0.3, bright: 0.36, space: 0.78, prog: [0, 6, 3, 5], layers: { pad: 1, melody: 1, bass: 1, air: 1 } },
+];
+let soAmbient = { on: false, preset: 0, density: 0.42, bright: 0.55, space: 0.6, prog: [0, 4, 5, 3], layers: { pad: 1, melody: 1, bass: 1, air: 1 } };
+try { Object.assign(soAmbient, JSON.parse(localStorage.getItem('so-ambient') || '{}')); soAmbient.on = false; } catch (e) {}
+let soAmbNodes = null, soAmbTimer = null, soAmbBar = 0, soAmbNextBar = 0, soAmbMelDeg = 4, soAmbMelDir = 1;
+const soAmbLog = [];
+function soAmbientPersist() {
+  try { localStorage.setItem('so-ambient', JSON.stringify(Object.assign({}, soAmbient, { on: false }))); } catch (e) {}
+}
+function soAmbScale() {
+  const sc = soScaleIntervals();
+  return sc.length === 12 ? SO_SCALES['Major'] : sc;
+}
+function soDegreeMidi(rootMidi, deg) {
+  const s = soAmbScale(), L = s.length;
+  return rootMidi + Math.floor(deg / L) * 12 + s[((deg % L) + L) % L];
+}
+function soBuildAmbient() {
+  const grid = document.querySelector('#tab-play .grid');
+  if (!grid || $('#soAmbientCard')) return;
+  const scaleSel = $('#scale');
+  if (scaleSel) ['Lydian', 'Mixolydian', 'Harmonic Minor'].forEach(n => {
+    if (![...scaleSel.options].some(o => o.value === n)) scaleSel.add(new Option(n, n));
+  });
+  const card = document.createElement('div');
+  card.id = 'soAmbientCard';
+  card.className = 'p-4 rounded-2xl bg-zinc-950/70 border border-zinc-900';
+  card.innerHTML =
+    '<div class="flex items-center gap-2 mb-2"><h3 class="font-semibold">Ambient</h3>' +
+    '<span id="soAmbProg" class="text-xs mono text-zinc-500"></span><div class="flex-1"></div>' +
+    '<select id="soAmbPreset" class="h-8 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
+      SO_AMBIENT_PRESETS.map((p, i) => '<option value="' + i + '">' + p.name + '</option>').join('') + '</select>' +
+    '<button id="soAmbBtn" aria-pressed="false" class="h-8 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-medium">On</button></div>' +
+    '<div id="soAmbXY" class="relative h-28 rounded-xl bg-zinc-900/70 border border-zinc-800 overflow-hidden" style="touch-action:none">' +
+      '<div class="absolute inset-0 grid place-items-center text-[10px] text-zinc-600 pointer-events-none">Bright → · Space ↑</div>' +
+      '<div id="soAmbDot" class="absolute w-3.5 h-3.5 rounded-full bg-cyan-400 pointer-events-none" style="transform:translate(-50%,-50%)"></div></div>' +
+    '<label class="flex items-center gap-2 text-[11px] text-zinc-400 mt-2">Density <input id="soAmbDensity" type="range" min="5" max="100" class="knob flex-1"></label>' +
+    '<div class="flex gap-1.5 mt-2">' +
+      ['pad', 'melody', 'bass', 'air'].map(l =>
+        '<button data-layer="' + l + '" class="so-amb-layer h-7 px-2.5 rounded-lg border text-xs capitalize">' + l + '</button>').join('') +
+    '</div>';
+  grid.appendChild(card);
+  const syncUI = () => {
+    $('#soAmbPreset').value = String(soAmbient.preset);
+    $('#soAmbDensity').value = Math.round(soAmbient.density * 100);
+    const dot = $('#soAmbDot');
+    dot.style.left = (soAmbient.bright * 100) + '%';
+    dot.style.top = ((1 - soAmbient.space) * 100) + '%';
+    $('#soAmbProg').textContent = soAmbient.prog.map(d => ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII'][d % 7]).join(' – ');
+    card.querySelectorAll('.so-amb-layer').forEach(b => {
+      const on = !!soAmbient.layers[b.dataset.layer];
+      b.className = 'so-amb-layer h-7 px-2.5 rounded-lg border text-xs capitalize ' +
+        (on ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-zinc-900 border-zinc-800 text-zinc-400');
+      b.setAttribute('aria-pressed', String(on));
+    });
+    const btn = $('#soAmbBtn');
+    btn.textContent = soAmbient.on ? 'Off' : 'On';
+    btn.setAttribute('aria-pressed', String(soAmbient.on));
+    btn.classList.toggle('bg-emerald-600', soAmbient.on);
+    btn.classList.toggle('text-white', soAmbient.on);
+  };
+  card._sync = syncUI;
+  $('#soAmbPreset').onchange = e => {
+    const p = SO_AMBIENT_PRESETS[+e.target.value];
+    soAmbient.preset = +e.target.value;
+    soAmbient.density = p.density; soAmbient.bright = p.bright; soAmbient.space = p.space;
+    soAmbient.prog = p.prog.slice(); soAmbient.layers = Object.assign({}, p.layers);
+    soAmbientPersist(); syncUI(); soAmbApplySpace();
+  };
+  $('#soAmbDensity').oninput = e => { soAmbient.density = +e.target.value / 100; soAmbientPersist(); };
+  card.querySelectorAll('.so-amb-layer').forEach(b => b.onclick = () => {
+    soAmbient.layers[b.dataset.layer] = soAmbient.layers[b.dataset.layer] ? 0 : 1;
+    soAmbientPersist(); syncUI();
+  });
+  const xy = $('#soAmbXY');
+  let xyDrag = false;
+  const xySet = e => {
+    const r = xy.getBoundingClientRect();
+    soAmbient.bright = soClamp((e.clientX - r.left) / r.width, 0, 1);
+    soAmbient.space = soClamp(1 - (e.clientY - r.top) / r.height, 0, 1);
+    syncUI(); soAmbApplySpace();
+  };
+  xy.addEventListener('pointerdown', e => { xyDrag = true; xy.setPointerCapture(e.pointerId); xySet(e); });
+  xy.addEventListener('pointermove', e => { if (xyDrag) xySet(e); });
+  xy.addEventListener('pointerup', () => { xyDrag = false; soAmbientPersist(); });
+  $('#soAmbBtn').onclick = () => soAmbient.on ? soAmbientStop() : soAmbientStart();
+  syncUI();
+}
+function soAmbApplySpace() {
+  if (!soAmbNodes || !audioCtx) return;
+  soAmbNodes.filter.frequency.setTargetAtTime(320 + soAmbient.bright * 3200, audioCtx.currentTime, 0.15);
+  soAmbNodes.verbGain.gain.setTargetAtTime(soAmbient.space * 0.7, audioCtx.currentTime, 0.1);
+  soAmbNodes.echoGain.gain.setTargetAtTime(soAmbient.space * 0.35, audioCtx.currentTime, 0.1);
+}
+async function soAmbientStart() {
+  await initAudio();
+  if (!soAmbNodes) {
+    const filter = audioCtx.createBiquadFilter();
+    filter.type = 'lowpass';
+    const gain = audioCtx.createGain(); gain.gain.value = 0.9;
+    filter.connect(gain); gain.connect(masterGain);
+    const conv = audioCtx.createConvolver(); conv.buffer = soImpulse(audioCtx, 2.8, 2.4);
+    const verbGain = audioCtx.createGain();
+    filter.connect(conv); conv.connect(verbGain); verbGain.connect(masterGain);
+    const delay = audioCtx.createDelay(2);
+    const fb = audioCtx.createGain(); fb.gain.value = 0.38;
+    const echoGain = audioCtx.createGain();
+    filter.connect(delay); delay.connect(fb); fb.connect(delay); delay.connect(echoGain); echoGain.connect(masterGain);
+    soAmbNodes = { filter, gain, verbGain, echoGain, delay };
+  }
+  soAmbNodes.delay.delayTime.value = 60 / bpm * 0.75;
+  soAmbApplySpace();
+  soAmbient.on = true;
+  soAmbBar = 0;
+  soAmbNextBar = audioCtx.currentTime + 0.1;
+  soAmbTimer = setInterval(soAmbSchedule, 120);
+  soAmbSchedule();
+  const card = $('#soAmbientCard'); if (card && card._sync) card._sync();
+}
+function soAmbientStop() {
+  soAmbient.on = false;
+  if (soAmbTimer) clearInterval(soAmbTimer);
+  soAmbTimer = null;
+  const card = $('#soAmbientCard'); if (card && card._sync) card._sync();
+}
+function soAmbTone(t, midi, dur, peak, type) {
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.type = type || 'sine';
+  o.frequency.value = 440 * Math.pow(2, (midi - 69) / 12);
+  g.gain.setValueAtTime(0, t);
+  g.gain.linearRampToValueAtTime(peak, t + Math.min(0.6, dur * 0.3));
+  g.gain.setValueAtTime(peak, t + dur * 0.7);
+  g.gain.linearRampToValueAtTime(0, t + dur);
+  o.connect(g); g.connect(soAmbNodes.filter);
+  o.start(t); o.stop(t + dur + 0.1);
+}
+function soAmbSchedule() {
+  if (!soAmbient.on || !audioCtx) return;
+  const barDur = 60 / bpm * 4;
+  while (soAmbNextBar < audioCtx.currentTime + 0.4) {
+    const t = soAmbNextBar, deg = soAmbient.prog[soAmbBar % soAmbient.prog.length];
+    const root = 48 + soKeyRoot;
+    if (soAmbient.layers.pad) {
+      [0, 2, 4, 6].forEach((off, i) => {
+        if (i === 3 && Math.random() < 0.4) return;
+        const midi = soDegreeMidi(root, deg + off);
+        soAmbLog.push({ type: 'pad', midi });
+        soAmbTone(t, midi, barDur * 1.25, 0.11, i % 2 ? 'sine' : 'triangle');
+      });
+    }
+    if (soAmbient.layers.bass) {
+      const midi = soDegreeMidi(36 + soKeyRoot, deg);
+      soAmbLog.push({ type: 'bass', midi });
+      soAmbTone(t, midi, Math.min(barDur, 2.6), 0.32, 'sine');
+    }
+    if (soAmbient.layers.air) {
+      const src = audioCtx.createBufferSource();
+      src.buffer = (() => { const b = audioCtx.createBuffer(1, Math.floor(audioCtx.sampleRate * (barDur + 0.5)), audioCtx.sampleRate); const dd = b.getChannelData(0); for (let i = 0; i < dd.length; i++) dd[i] = Math.random() * 2 - 1; return b; })();
+      const f = audioCtx.createBiquadFilter(); f.type = 'bandpass';
+      f.frequency.value = 600 + soAmbient.bright * 1800; f.Q.value = 0.7;
+      const g = audioCtx.createGain();
+      g.gain.setValueAtTime(0, t);
+      g.gain.linearRampToValueAtTime(0.035, t + barDur * 0.5);
+      g.gain.linearRampToValueAtTime(0, t + barDur * 1.1);
+      src.connect(f); f.connect(g); g.connect(soAmbNodes.filter);
+      src.start(t); src.stop(t + barDur * 1.15);
+      soAmbLog.push({ type: 'air', midi: -1 });
+    }
+    if (soAmbient.layers.melody) {
+      const slots = 8;
+      for (let i = 0; i < slots; i++) {
+        if (Math.random() > soAmbient.density) continue;
+        const r = Math.random();
+        if (r < 0.55) soAmbMelDeg += soAmbMelDir * (Math.random() < 0.7 ? 1 : 2);
+        else if (r < 0.7) soAmbMelDeg -= soAmbMelDir;
+        else if (r < 0.8) soAmbMelDeg += Math.random() < 0.5 ? -2 : 3;
+        if (soAmbMelDeg > 11) { soAmbMelDeg = 9; soAmbMelDir = -1; }
+        if (soAmbMelDeg < 2) { soAmbMelDeg = 4; soAmbMelDir = 1; }
+        const midi = soDegreeMidi(60 + soKeyRoot, soAmbMelDeg);
+        soAmbLog.push({ type: 'melody', midi });
+        soAmbTone(t + i * barDur / slots, midi, 1.4 + soAmbient.space * 1.2, 0.16, 'sine');
+      }
+    }
+    if (soAmbLog.length > 400) soAmbLog.splice(0, soAmbLog.length - 400);
+    soAmbBar++;
+    soAmbNextBar += barDur;
+  }
+}
+SO.ambient = () => JSON.parse(JSON.stringify(soAmbient));
+SO.ambientLog = () => soAmbLog.slice();
+/* ================= 12. Touch fretboard =================
+   Scrollable neck, capo, fingered chord shapes + presets, sound-hole
+   strum/pick, Karplus-Strong pluck voices. Guitar/bass/ukulele. */
+const SO_FRET_INSTRUMENTS = {
+  guitar: { label: 'Guitar', strings: [40, 45, 50, 55, 59, 64], names: ['E', 'A', 'D', 'G', 'B', 'e'] },
+  bass: { label: 'Bass', strings: [28, 33, 38, 43], names: ['E', 'A', 'D', 'G'] },
+  ukulele: { label: 'Ukulele', strings: [67, 60, 64, 69], names: ['G', 'C', 'E', 'A'] },
+};
+const SO_TUNINGS = {
+  'Standard': null,
+  'Drop D': [38, 45, 50, 55, 59, 64],
+  'Open G': [38, 43, 50, 55, 59, 62],
+  'DADGAD': [38, 45, 50, 55, 57, 62],
+};
+/* shapes low string first; -1 muted, 0 open */
+const SO_CHORD_SHAPES = {
+  'G': [3, 2, 0, 0, 0, 3], 'C': [-1, 3, 2, 0, 1, 0], 'D': [-1, -1, 0, 2, 3, 2],
+  'Em': [0, 2, 2, 0, 0, 0], 'Am': [-1, 0, 2, 2, 1, 0], 'E': [0, 2, 2, 1, 0, 0],
+  'A': [-1, 0, 2, 2, 2, 0], 'Dm': [-1, -1, 0, 2, 3, 1], 'G7': [3, 2, 0, 0, 0, 1],
+  'Cadd9': [-1, 3, 2, 0, 3, 3], 'F barre': [1, 3, 3, 2, 1, 1], 'Bm barre': [-1, 2, 4, 4, 3, 2],
+};
+let soFret = { instrument: 'guitar', tuning: 'Standard', capo: 0, voice: 'steel', shape: [3, 2, 0, 0, 0, 3], record: false };
+try { Object.assign(soFret, JSON.parse(localStorage.getItem('so-fretboard') || '{}')); } catch (e) {}
+const soStrumLog = [];
+const soPluckCache = {};
+function soFretPersist() { try { localStorage.setItem('so-fretboard', JSON.stringify(soFret)); } catch (e) {} }
+function soFretOpenStrings() {
+  const inst = SO_FRET_INSTRUMENTS[soFret.instrument];
+  if (soFret.instrument === 'guitar' && SO_TUNINGS[soFret.tuning]) return SO_TUNINGS[soFret.tuning].slice();
+  return inst.strings.slice();
+}
+function soFretPitches() {
+  const open = soFretOpenStrings();
+  return soFret.shape.map((f, i) => {
+    if (f < 0 || i >= open.length) return null;
+    return open[i] + Math.max(f, soFret.capo);
+  });
+}
+function soChordName(pitches) {
+  const notes = pitches.filter(p => p !== null);
+  if (notes.length < 2) return notes.length ? soPlayNoteName(notes[0]) : '—';
+  const pcs = [...new Set(notes.map(p => ((p % 12) + 12) % 12))];
+  const bassPc = ((notes[0] % 12) + 12) % 12;
+  const templates = [
+    ['', [0, 4, 7]], ['m', [0, 3, 7]], ['7', [0, 4, 7, 10]], ['maj7', [0, 4, 7, 11]],
+    ['m7', [0, 3, 7, 10]], ['dim', [0, 3, 6]], ['aug', [0, 4, 8]], ['sus4', [0, 5, 7]],
+    ['sus2', [0, 2, 7]], ['add9', [0, 2, 4, 7]], ['6', [0, 4, 7, 9]], ['m6', [0, 3, 7, 9]],
+    ['9', [0, 2, 4, 7, 10]], ['5', [0, 7]], ['m7b5', [0, 3, 6, 10]],
+  ];
+  for (const root of pcs) {
+    const rel = pcs.map(p => ((p - root) % 12 + 12) % 12).sort((a, b) => a - b);
+    for (const [suffix, tmpl] of templates) {
+      if (rel.length === tmpl.length && rel.every((v, i) => v === tmpl[i])) {
+        const name = SO_NOTES12[root] + suffix;
+        return root === bassPc ? name : name + '/' + SO_NOTES12[bassPc];
+      }
+    }
+  }
+  return pcs.map(p => SO_NOTES12[p]).join(' ');
+}
+async function soPluck(midi, velocity, stringIdx) {
+  await initAudio();
+  const key = soFret.voice + ':' + midi;
+  let buf = soPluckCache[key];
+  if (!buf) {
+    const sr = audioCtx.sampleRate, dur = 2.2, len = Math.floor(sr * dur);
+    buf = audioCtx.createBuffer(1, len, sr);
+    const d = buf.getChannelData(0);
+    const freq = 440 * Math.pow(2, (midi - 69) / 12);
+    const N = Math.max(2, Math.round(sr / freq));
+    const damp = soFret.voice === 'nylon' ? 0.994 : soFret.voice === 'electric' ? 0.997 : 0.998;
+    const bright = soFret.voice === 'nylon' ? 0.35 : 0.5;
+    let prev = 0;
+    for (let i = 0; i < N; i++) {
+      const noise = Math.random() * 2 - 1;
+      prev = prev + bright * (noise - prev); // nylon: softer excitation
+      d[i] = prev;
+    }
+    for (let i = N; i < len; i++) {
+      const a = d[i - N], b = d[i - N + 1] || a;
+      d[i] = damp * 0.5 * (a + b);
+    }
+    soPluckCache[key] = buf;
+  }
+  const src = audioCtx.createBufferSource();
+  src.buffer = buf;
+  const g = audioCtx.createGain();
+  g.gain.value = soClamp(velocity, 0.05, 1) * 0.55;
+  src.connect(g);
+  const dest = tracks[currentPianoTrack] ? tracks[currentPianoTrack].input : masterGain;
+  if (soFret.voice === 'electric') {
+    const shaper = audioCtx.createWaveShaper();
+    shaper.curve = soDriveCurve(0.35);
+    g.connect(shaper); shaper.connect(dest);
+  } else {
+    g.connect(dest);
+  }
+  src.start();
+  soStrumLog.push({ string: stringIdx, midi, velocity: Math.round(velocity * 100) / 100 });
+  if (soStrumLog.length > 200) soStrumLog.splice(0, soStrumLog.length - 200);
+  if (soFret.record && isPlaying) {
+    let note = midi - 60;
+    while (note < 0) note += 12;
+    while (note > 23) note -= 12;
+    const step = typeof soCurrentStep === 'number' ? soCurrentStep : 0;
+    if (!pianoPattern.some(p => p.step === step && p.note === note)) {
+      pianoPattern.push({ step, note });
+      drawPianoNotes();
+    }
+  }
+}
+function soBuildFretboard() {
+  if ($('#tab-fret')) return;
+  const tabBtns = document.querySelectorAll('.tab-btn');
+  const jamBtn = document.querySelector('[data-tab="jam"]');
+  const btn = document.createElement('button');
+  btn.className = 'tab-btn px-3 py-1.5 rounded-lg text-xs font-medium text-zinc-400 hover:text-zinc-200 transition';
+  btn.dataset.tab = 'fret';
+  btn.textContent = 'Fretboard';
+  if (jamBtn) jamBtn.parentNode.insertBefore(btn, jamBtn);
+  else if (tabBtns.length) tabBtns[tabBtns.length - 1].after(btn);
+  const section = document.createElement('section');
+  section.id = 'tab-fret';
+  section.className = 'tab-panel absolute inset-0 overflow-auto hidden';
+  section.innerHTML =
+    '<div class="p-3 sm:p-4 max-w-5xl mx-auto space-y-3">' +
+      '<div class="flex flex-wrap items-center gap-2">' +
+        '<select id="soFretInst" class="h-8 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
+          Object.entries(SO_FRET_INSTRUMENTS).map(([k, v]) => '<option value="' + k + '">' + v.label + '</option>').join('') + '</select>' +
+        '<select id="soFretTuning" class="h-8 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
+          Object.keys(SO_TUNINGS).map(t => '<option>' + t + '</option>').join('') + '</select>' +
+        '<select id="soFretVoice" class="h-8 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
+          '<option value="nylon">Nylon</option><option value="steel">Steel</option><option value="electric">Electric</option></select>' +
+        '<label class="flex items-center gap-1 text-xs text-zinc-400">Capo ' +
+          '<button id="soCapoMinus" class="w-7 h-7 rounded-lg bg-zinc-900 border border-zinc-800">−</button>' +
+          '<span id="soCapoVal" class="mono w-4 text-center text-zinc-200">0</span>' +
+          '<button id="soCapoPlus" class="w-7 h-7 rounded-lg bg-zinc-900 border border-zinc-800">+</button></label>' +
+        '<button id="soFretRecord" aria-pressed="false" class="h-8 px-3 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">Record</button>' +
+        '<div class="flex-1"></div>' +
+        '<div id="soChordName" class="text-xl font-bold mono"></div>' +
+        '<span id="soChordKey" class="text-[11px] px-2 py-0.5 rounded-full border border-zinc-800 text-zinc-500"></span>' +
+      '</div>' +
+      '<div id="soShapeRow" class="flex flex-wrap gap-1.5"></div>' +
+      '<div id="soNeckWrap" class="overflow-x-auto rounded-2xl border border-zinc-900 bg-zinc-950/70">' +
+        '<div id="soNeck" class="relative" style="min-width:760px"></div></div>' +
+      '<canvas id="soSoundHole" class="w-full rounded-2xl border border-zinc-900 bg-zinc-950/70" height="170" style="touch-action:none"></canvas>' +
+    '</div>';
+  const main = document.querySelector('main') || document.body;
+  main.appendChild(section);
+  btn.onclick = () => {
+    document.querySelectorAll('.tab-btn').forEach(x => x.classList.remove('active', 'bg-zinc-800', 'text-white'));
+    btn.classList.add('active', 'bg-zinc-800', 'text-white');
+    document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
+    section.classList.remove('hidden');
+    soActiveTab = 'fret';
+    soFretRender();
+    soHoleDraw();
+  };
+  $('#soFretInst').value = soFret.instrument;
+  $('#soFretTuning').value = soFret.tuning;
+  $('#soFretVoice').value = soFret.voice;
+  $('#soFretInst').onchange = e => {
+    soFret.instrument = e.target.value;
+    const n = SO_FRET_INSTRUMENTS[soFret.instrument].strings.length;
+    soFret.shape = new Array(n).fill(0);
+    soFretPersist(); soFretRender(); soHoleDraw();
+  };
+  $('#soFretTuning').onchange = e => { soFret.tuning = e.target.value; soFretPersist(); soFretRender(); };
+  $('#soFretVoice').onchange = e => { soFret.voice = e.target.value; soFretPersist(); };
+  $('#soCapoMinus').onclick = () => { soFret.capo = Math.max(0, soFret.capo - 1); soFretPersist(); soFretRender(); };
+  $('#soCapoPlus').onclick = () => { soFret.capo = Math.min(7, soFret.capo + 1); soFretPersist(); soFretRender(); };
+  $('#soFretRecord').onclick = e => {
+    soFret.record = !soFret.record;
+    e.target.setAttribute('aria-pressed', String(soFret.record));
+    e.target.classList.toggle('bg-red-600', soFret.record);
+    e.target.classList.toggle('text-white', soFret.record);
+    soFretPersist();
+  };
+  if (soFret.record) $('#soFretRecord').click(), soFret.record = true;
+  const shapeRow = $('#soShapeRow');
+  Object.keys(SO_CHORD_SHAPES).forEach(name => {
+    const b = document.createElement('button');
+    b.className = 'h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs';
+    b.textContent = name;
+    b.dataset.shape = name;
+    b.onclick = () => {
+      if (soFret.instrument !== 'guitar') { toast('Guitar shapes'); return; }
+      soFret.shape = SO_CHORD_SHAPES[name].map(f => f > 0 ? f + soFret.capo : f);
+      soFretPersist(); soFretRender();
+    };
+    shapeRow.appendChild(b);
+  });
+  [['Shift −', -1], ['Shift +', 1]].forEach(([label, d]) => {
+    const b = document.createElement('button');
+    b.className = 'h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs';
+    b.textContent = label;
+    b.onclick = () => {
+      soFret.shape = soFret.shape.map(f => f < 0 ? -1 : Math.max(soFret.capo, f + d === 0 ? soFret.capo : f + d));
+      soFretPersist(); soFretRender();
+    };
+    shapeRow.appendChild(b);
+  });
+  soHoleInit();
+  soFretRender();
+}
+function soFretRender() {
+  const neck = $('#soNeck');
+  if (!neck) return;
+  const inst = SO_FRET_INSTRUMENTS[soFret.instrument];
+  const nStrings = inst.strings.length;
+  if (soFret.shape.length !== nStrings) soFret.shape = new Array(nStrings).fill(0);
+  $('#soCapoVal').textContent = soFret.capo;
+  const pitches = soFretPitches();
+  $('#soChordName').textContent = soChordName(pitches);
+  const pcs = soScalePcs();
+  const inKey = pitches.filter(p => p !== null).every(p => pcs.includes(((p % 12) + 12) % 12));
+  const keyBadge = $('#soChordKey');
+  keyBadge.textContent = inKey ? 'in key' : 'out of key';
+  keyBadge.className = 'text-[11px] px-2 py-0.5 rounded-full border ' +
+    (inKey ? 'border-emerald-800 text-emerald-400' : 'border-zinc-800 text-zinc-500');
+  const FRETS = 15, cellW = 46, rowH = 34, labelW = 64;
+  neck.style.height = (rowH * (nStrings + 1) + 8) + 'px';
+  neck.style.minWidth = (labelW + FRETS * cellW + 16) + 'px';
+  let html = '';
+  for (let f = 1; f <= FRETS; f++) {
+    html += '<div class="absolute text-[10px] mono text-zinc-600 text-center" style="left:' + (labelW + (f - 1) * cellW) + 'px;width:' + cellW + 'px;top:2px">' + f + '</div>';
+    if ([3, 5, 7, 9, 15].includes(f)) {
+      html += '<div class="absolute w-2.5 h-2.5 rounded-full bg-zinc-800" style="left:' + (labelW + (f - 0.5) * cellW - 5) + 'px;top:' + (rowH * (nStrings / 2 + 0.5)) + 'px"></div>';
+    }
+    if (f === 12) {
+      html += '<div class="absolute w-2.5 h-2.5 rounded-full bg-zinc-800" style="left:' + (labelW + 11.5 * cellW - 5) + 'px;top:' + (rowH * 1.8) + 'px"></div>' +
+              '<div class="absolute w-2.5 h-2.5 rounded-full bg-zinc-800" style="left:' + (labelW + 11.5 * cellW - 5) + 'px;top:' + (rowH * (nStrings - 0.2)) + 'px"></div>';
+    }
+  }
+  if (soFret.capo > 0) {
+    html += '<div class="absolute bg-amber-500/80 rounded" title="Capo ' + soFret.capo + '" style="left:' + (labelW + (soFret.capo - 1) * cellW + cellW - 7) + 'px;width:7px;top:' + rowH + 'px;height:' + (rowH * nStrings) + 'px"></div>';
+  }
+  // rows: high string on top
+  for (let row = 0; row < nStrings; row++) {
+    const si = nStrings - 1 - row;
+    const y = rowH * (row + 1);
+    const f = soFret.shape[si];
+    html += '<button data-open="' + si + '" class="absolute h-7 rounded-lg border text-xs mono ' +
+      (f < 0 ? 'bg-red-950 border-red-900 text-red-300' : 'bg-zinc-900 border-zinc-800 text-zinc-300') +
+      '" style="left:6px;width:52px;top:' + (y + 3) + 'px">' + inst.names[si] + ' ' + (f < 0 ? '×' : f === 0 ? '○' : f) + '</button>';
+    html += '<div class="absolute bg-zinc-700" style="left:' + labelW + 'px;right:8px;top:' + (y + rowH / 2) + 'px;height:' + (1 + (nStrings - si) * 0.35) + 'px"></div>';
+    for (let fret = 1; fret <= FRETS; fret++) {
+      const active = f === fret;
+      html += '<button data-string="' + si + '" data-fret="' + fret + '" aria-label="string ' + (si + 1) + ' fret ' + fret +
+        '" class="absolute rounded-full border ' +
+        (active ? 'bg-emerald-500 border-emerald-300' : 'bg-transparent border-zinc-800/60 hover:border-zinc-600') +
+        '" style="left:' + (labelW + (fret - 0.5) * cellW - 11) + 'px;width:22px;height:22px;top:' + (y + rowH / 2 - 11) + 'px"></button>';
+      html += '<div class="absolute bg-zinc-800" style="left:' + (labelW + fret * cellW) + 'px;width:2px;top:' + rowH + 'px;height:' + (rowH * nStrings) + 'px"></div>';
+    }
+  }
+  neck.innerHTML = html;
+  neck.querySelectorAll('[data-open]').forEach(b => b.onclick = () => {
+    const si = +b.dataset.open;
+    soFret.shape[si] = soFret.shape[si] < 0 ? 0 : -1;
+    soFretPersist(); soFretRender();
+  });
+  neck.querySelectorAll('[data-string]').forEach(b => {
+    b.addEventListener('pointerdown', e => {
+      e.preventDefault();
+      const si = +b.dataset.string, fret = +b.dataset.fret;
+      soFret.shape[si] = soFret.shape[si] === fret ? 0 : fret;
+      soFretPersist(); soFretRender();
+      const p = soFretPitches()[si];
+      if (p !== null && soFret.shape[si] > 0) soPluck(p, 0.5, si);
+    });
+  });
+}
+/* sound hole: swipe across strings to strum, tap to pick */
+const soHoleVibe = {};
+function soHoleInit() {
+  const cv = $('#soSoundHole');
+  if (!cv || cv._init) return;
+  cv._init = true;
+  let last = null, crossed = new Set();
+  const pos = e => {
+    const r = cv.getBoundingClientRect();
+    return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, t: performance.now() };
+  };
+  const stringAtY = y => {
+    const n = SO_FRET_INSTRUMENTS[soFret.instrument].strings.length;
+    const idx = Math.floor(y * n);
+    return idx >= 0 && idx < n ? n - 1 - idx : null; // top row = high string
+  };
+  cv.addEventListener('pointerdown', e => {
+    cv.setPointerCapture(e.pointerId);
+    last = pos(e);
+    crossed = new Set();
+    const si = stringAtY(last.y);
+    if (si !== null) {
+      crossed.add(si);
+      const p = soFretPitches()[si];
+      if (p !== null) { soPluck(p, 0.65, si); soHoleVibe[si] = 1; }
+    }
+    soHoleDraw();
+  });
+  cv.addEventListener('pointermove', e => {
+    if (!last) return;
+    const cur = pos(e);
+    const dt = Math.max(1, cur.t - last.t);
+    const speed = Math.abs(cur.y - last.y) / dt * 1000; // fraction/sec
+    const vel = soClamp(0.3 + speed * 0.55, 0.3, 1);
+    const n = SO_FRET_INSTRUMENTS[soFret.instrument].strings.length;
+    const from = Math.floor(last.y * n), to = Math.floor(cur.y * n);
+    const step = to > from ? 1 : -1;
+    for (let row = from + step; step > 0 ? row <= to : row >= to; row += step) {
+      if (row < 0 || row >= n) continue;
+      const si = n - 1 - row;
+      if (crossed.has(si)) continue;
+      crossed.add(si);
+      const p = soFretPitches()[si];
+      if (p !== null) { soPluck(p, vel, si); soHoleVibe[si] = vel; }
+    }
+    last = cur;
+    soHoleDraw();
+  });
+  const end = () => { last = null; };
+  cv.addEventListener('pointerup', end);
+  cv.addEventListener('pointercancel', end);
+}
+function soHoleDraw() {
+  const cv = $('#soSoundHole');
+  if (!cv) return;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const w = cv.clientWidth || 600, h = 170;
+  if (cv.width !== w * dpr) { cv.width = w * dpr; cv.height = h * dpr; }
+  const x = cv.getContext('2d');
+  x.setTransform(dpr, 0, 0, dpr, 0, 0);
+  x.clearRect(0, 0, w, h);
+  x.beginPath();
+  x.arc(w / 2, h / 2, Math.min(w, h) * 0.42, 0, Math.PI * 2);
+  x.fillStyle = '#09090b'; x.fill();
+  x.strokeStyle = '#3f3f46'; x.lineWidth = 3; x.stroke();
+  const inst = SO_FRET_INSTRUMENTS[soFret.instrument];
+  const n = inst.strings.length;
+  const pitches = soFretPitches();
+  for (let row = 0; row < n; row++) {
+    const si = n - 1 - row;
+    const y = (row + 0.5) / n * h;
+    const vibe = (soHoleVibe[si] || 0) * 3;
+    x.beginPath();
+    for (let px = 12; px <= w - 12; px += 8) {
+      const off = Math.sin(px / 26 + performance.now() / 28) * vibe * Math.sin(Math.PI * px / w);
+      px === 12 ? x.moveTo(px, y + off) : x.lineTo(px, y + off);
+    }
+    x.strokeStyle = pitches[si] === null ? '#52525b' : '#d4d4d8';
+    x.lineWidth = 1 + (n - si) * 0.4;
+    x.stroke();
+    x.fillStyle = '#a1a1aa';
+    x.font = '11px monospace';
+    x.fillText(inst.names[si], 14, y - 4);
+  }
+  let anyVibe = false;
+  for (const k in soHoleVibe) {
+    soHoleVibe[k] *= 0.92;
+    if (soHoleVibe[k] > 0.02) anyVibe = true;
+  }
+  if (anyVibe && !cv._anim) {
+    cv._anim = true;
+    requestAnimationFrame(() => { cv._anim = false; soHoleDraw(); });
+  }
+}
+SO.fretPitches = soFretPitches;
+SO.chordName = () => soChordName(soFretPitches());
+SO.strumLog = () => soStrumLog.slice();
+SO.setFretShape = shape => { soFret.shape = shape.slice(); soFretRender(); };
+SO.setCapo = c => { soFret.capo = c; soFretRender(); };
 /* ================= Init ================= */
 soBuildSamplePanel();
 soBuildPianoControls();
@@ -4136,6 +4714,8 @@ soBuildPedalboard();
 soBuildPlayTab();
 soBuildStayInKey();
 soBuildAutoTune();
+soBuildAmbient();
+soBuildFretboard();
 soBuildLittleHands();
 soBuildTapTempo();
 soBuildScope();
