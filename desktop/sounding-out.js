@@ -11878,12 +11878,27 @@ function soMetroOpen() {
 function soBuildTunerMetro() {
   if ($('#soMetroFab')) return;
   const wrap = document.createElement('div');
-  wrap.style.cssText = 'position:fixed;right:12px;bottom:calc(132px + env(safe-area-inset-bottom));z-index:80;display:flex;flex-direction:column;gap:8px;align-items:flex-end';
+  wrap.style.cssText = 'position:fixed;right:12px;bottom:calc(72px + env(safe-area-inset-bottom));z-index:80;display:flex;flex-direction:column;gap:8px;align-items:flex-end';
+  const fabStyle = 'height:48px;padding:0 16px;border-radius:14px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:14px;font-weight:700;box-shadow:0 4px 16px rgba(0,0,0,.5)';
   wrap.innerHTML =
-    '<button id="soTunerFab" style="height:48px;padding:0 16px;border-radius:14px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:14px;font-weight:700;box-shadow:0 4px 16px rgba(0,0,0,.5)">Tuner</button>' +
-    '<button id="soMetroFab" aria-pressed="false" style="height:48px;padding:0 16px;border-radius:14px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:14px;font-weight:700;box-shadow:0 4px 16px rgba(0,0,0,.5)">Click</button>';
+    '<div id="soToolsMenu" style="display:none;flex-direction:column;gap:8px;align-items:flex-end">' +
+    '<button id="soGtMenuBtn" style="' + fabStyle + ';background:#b45309;color:#fff;border-color:#92400e">Guitarist</button>' +
+    '<button id="soTunerFab" style="' + fabStyle + '">Tuner</button>' +
+    '<button id="soMetroFab" aria-pressed="false" style="' + fabStyle + '">Click</button>' +
+    '<button id="soMetroSettingsBtn" style="' + fabStyle + '">Metronome settings</button></div>' +
+    '<button id="soToolsFab" aria-expanded="false" style="' + fabStyle + '">Tools</button>';
   document.body.appendChild(wrap);
-  wrap.querySelector('#soTunerFab').onclick = soTunerOpen;
+  const gtFab = $('#soGtFab');
+  if (gtFab) gtFab.style.display = 'none';
+  const menu = wrap.querySelector('#soToolsMenu');
+  wrap.querySelector('#soToolsFab').onclick = () => {
+    const open = menu.style.display !== 'flex';
+    menu.style.display = open ? 'flex' : 'none';
+    wrap.querySelector('#soToolsFab').setAttribute('aria-expanded', String(open));
+  };
+  wrap.querySelector('#soGtMenuBtn').onclick = () => { menu.style.display = 'none'; soGtOpen(); };
+  wrap.querySelector('#soMetroSettingsBtn').onclick = () => { menu.style.display = 'none'; soMetroOpen(); };
+  wrap.querySelector('#soTunerFab').onclick = () => { menu.style.display = 'none'; soTunerOpen(); };
   let pressTimer = null, longPressed = false;
   const fab = wrap.querySelector('#soMetroFab');
   fab.addEventListener('pointerdown', () => {
