@@ -198,6 +198,7 @@ function renderSampleList() {
       '<label class="flex items-center gap-1 text-zinc-400">Len <input type="range" class="so-range so-len" min="0.05" max="' + Math.max(0.05, s.dur - s.offset).toFixed(2) + '" step="0.01" value="' + Math.min(s.length, s.dur - s.offset).toFixed(2) + '"> <span class="so-len-v text-zinc-300 w-9">' + Math.min(s.length, s.dur - s.offset).toFixed(2) + 's</span></label>' +
       '<label class="flex items-center gap-1 text-zinc-400">Gain <input type="range" class="so-range so-gain" min="0" max="1.5" step="0.01" value="' + s.gain + '"></label>' +
       '<button class="so-play h-6 px-2 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700">Play</button>' +
+      '<button class="so-edit h-6 px-2 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700">Edit</button>' +
       '<button class="so-remove h-6 px-2 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-400">Remove</button>';
     const assign = chip.querySelector('.so-assign');
     assign.value = s.target || '';
@@ -217,6 +218,7 @@ function renderSampleList() {
       src.connect(g).connect(masterGain);
       src.start(0, Math.min(s.offset, s.dur - 0.01), Math.max(0.02, Math.min(s.length, s.dur - s.offset)));
     };
+    chip.querySelector('.so-edit').onclick = () => soSampleEditorOpen(s);
     chip.querySelector('.so-remove').onclick = () => {
       soSetSampleTarget(s, null);
       soSamples = soSamples.filter(x => x !== s);
@@ -234,12 +236,15 @@ playSound = function (tIdx, time, v, vel) {
   const meta = soSampleMetaForTarget(id, 'drum');
   const buf = customBuffers[id];
   if (meta && buf) {
-    const src = audioCtx.createBufferSource(); src.buffer = buf;
+    soSampleDefaults(meta);
+    const src = audioCtx.createBufferSource(); src.buffer = soSampleBuffer(meta);
+    src.playbackRate.value = Math.pow(2, (meta.pitchSemi || 0) / 12);
+    src.loop = !!meta.loop;
     const g = audioCtx.createGain();
     const off = Math.min(meta.offset, buf.duration - 0.01);
     const len = Math.max(0.02, Math.min(meta.length, buf.duration - off));
-    g.gain.setValueAtTime(vel * (meta.gain ?? 1), time);
-    g.gain.exponentialRampToValueAtTime(0.001, time + len);
+    if (meta.loop) { src.loopStart = off; src.loopEnd = off + len; }
+    soSampleEnv(g, time, len / src.playbackRate.value, vel * (meta.gain ?? 1), meta);
     src.connect(g).connect(tracks[id].input);
     src.start(time, off, len);
     return;
@@ -268,6 +273,7 @@ const SO_VOICES = [
   { id: 'classic_pluck', name: 'S-Pluck', cat: 'Classic' },
   { id: 'classic_lead', name: 'S-Lead', cat: 'Classic' },
   // Keys
+  { id: 'soft_keys', name: 'Soft Keys', cat: 'Keys', oscs: [['sine',1,0,1],['triangle',1,0,0.45],['sine',2,0,0.18]], gain: 0.3, atk: 0.009, dec: 0.55, sus: 0.32, rel: 0.45, fType: 'lowpass', fMult: 3.2, fQ: 0.4 },
   { id: 'velvet_piano', name: 'Velvet Piano', cat: 'Keys', oscs: [['triangle',1,0,1],['sine',2,0,0.35],['sine',3,0,0.12]], gain: 0.34, atk: 0.004, dec: 0.5, sus: 0.35, rel: 0.35, fType: 'lowpass', fMult: 6, fQ: 0.4 },
   { id: 'bright_piano', name: 'Bright Piano', cat: 'Keys', oscs: [['sawtooth',1,0,0.7],['square',1,4,0.3],['sine',2,0,0.4]], gain: 0.26, atk: 0.003, dec: 0.35, sus: 0.3, rel: 0.3, fType: 'lowpass', fMult: 4, fEnv: 3, fDec: 0.25, fQ: 0.7 },
   { id: 'rhodes_glow', name: 'Rhodes Glow', cat: 'Keys', oscs: [['sine',1,0,1],['sine',2,0,0.25]], gain: 0.36, atk: 0.005, dec: 0.8, sus: 0.45, rel: 0.5, fm: [14, 1.6, 0.18], trem: [4.5, 0.18] },
@@ -575,19 +581,25 @@ playSynthNote = function (trackId, noteIdx, time, vel, lenSteps = 1) {
   const buf = soInstBuffers[trackId];
   if (buf && tracks[trackId] && audioCtx) {
     const meta = soSampleMetaForTarget(trackId, 'inst');
+    if (meta) soSampleDefaults(meta);
     const root = meta ? meta.rootNote : 0;
-    const src = audioCtx.createBufferSource(); src.buffer = buf;
-    const rate = Math.pow(2, (noteIdx - root) / 12);
+    const src = audioCtx.createBufferSource(); src.buffer = meta ? soSampleBuffer(meta) : buf;
+    const rate = Math.pow(2, (noteIdx - root + (meta ? meta.pitchSemi || 0 : 0)) / 12);
+    src.loop = !!(meta && meta.loop);
     src.playbackRate.value = rate;
     const g = audioCtx.createGain();
     const dur = Math.max(0.1, (60 / bpm / 4) * lenSteps);
     const off = meta ? Math.min(meta.offset, buf.duration - 0.01) : 0;
     const len = meta ? Math.max(0.02, Math.min(meta.length, buf.duration - off)) : buf.duration;
     const gv = vel * 0.3 * (meta ? (meta.gain ?? 1) : 1);
-    g.gain.setValueAtTime(0, time);
-    g.gain.linearRampToValueAtTime(gv, time + 0.01);
-    g.gain.setValueAtTime(gv, time + Math.max(0.02, dur - 0.05));
-    g.gain.exponentialRampToValueAtTime(0.001, time + dur);
+    if (meta && (meta.fadeIn > 0.001 || meta.fadeOut > 0.001)) {
+      soSampleEnv(g, time, dur, gv, meta);
+    } else {
+      g.gain.setValueAtTime(0, time);
+      g.gain.linearRampToValueAtTime(gv, time + 0.01);
+      g.gain.setValueAtTime(gv, time + Math.max(0.02, dur - 0.05));
+      g.gain.exponentialRampToValueAtTime(0.001, time + dur);
+    }
     const bendS = (typeof soBendCurveFor === 'function') ? soBendCurveFor(trackId, lenSteps) : null;
     if (bendS && src.detune) {
       src.detune.setValueAtTime(bendS[0][1], time);
@@ -634,7 +646,7 @@ async function soSaveExtension() {
     for (let c = 0; c < buf.numberOfChannels; c++) channels.push(buf.getChannelData(c));
     ser[id] = { sr: buf.sampleRate, channels };
   }
-  const meta = soSamples.map(s => ({ id: s.id, name: s.name, dur: s.dur, kind: s.kind, target: s.target, offset: s.offset, length: s.length, gain: s.gain, rootNote: s.rootNote }));
+  const meta = soSamples.map(s => ({ id: s.id, name: s.name, dur: s.dur, kind: s.kind, target: s.target, offset: s.offset, length: s.length, gain: s.gain, rootNote: s.rootNote, fadeIn: s.fadeIn || 0, fadeOut: s.fadeOut || 0, reverse: !!s.reverse, pitchSemi: s.pitchSemi || 0, loop: !!s.loop }));
   const tx = db.transaction('projects', 'readwrite');
   tx.objectStore('projects').put({ meta, instBuffers: ser, voices: Object.assign({}, soTrackVoices), bend: (typeof soBendSerialize === 'function') ? soBendSerialize() : {},
     play: (typeof soPlaySerialize === 'function') ? soPlaySerialize() : null,
@@ -1613,6 +1625,8 @@ function soLoadSharedHash() {
    two-second hold on the mode button unlocks effects and true chromatic
    keys; the same hold re-locks. Mode state syncs in Jam like sections. */
 let soLittleHands = true;
+let soLhVoice = 'soft_keys';
+try { soLhVoice = localStorage.getItem('so-lh-voice') || 'soft_keys'; } catch (e) {}
 let soLhLastNote = null;
 let soLhLastRaw = -1, soLhLastAt = 0;
 function soLhIntervals() {
@@ -1650,7 +1664,12 @@ async function soLhPlay(rawIdx) {
   if (note < 0) return rawIdx;
   soLhLastNote = note;
   await initAudio();
-  if (audioCtx) playSynthNote(currentPianoTrack, note, audioCtx.currentTime, soDynVel(0.9), 2);
+  if (audioCtx && soLittleHands && soLhVoice !== 'track' && SO_VOICE_BY_ID[soLhVoice] && tracks[currentPianoTrack]) {
+    /* Gentle default: Little Hands never blasts the harsh classic synth. */
+    const freq = 440 * Math.pow(2, (60 + note - 69) / 12);
+    soRegisterVoice(currentPianoTrack, soRenderVoice(audioCtx, tracks[currentPianoTrack].input,
+      SO_VOICE_BY_ID[soLhVoice], freq, audioCtx.currentTime, soDynVel(0.75), 1.2, null));
+  } else if (audioCtx) playSynthNote(currentPianoTrack, note, audioCtx.currentTime, soDynVel(0.75), 2);
   const el = document.querySelector('#soLhKeys [data-note="' + rawIdx + '"]');
   if (el) { el.classList.add('so-lh-hit'); setTimeout(() => el.classList.remove('so-lh-hit'), 180); }
   return note;
@@ -1732,6 +1751,10 @@ function soBuildLittleHands() {
       '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#2dd4bf" stroke-width="2" stroke-linecap="round"><path d="M18 11V6.5a1.5 1.5 0 0 0-3 0V11m0-5.5v-2a1.5 1.5 0 0 0-3 0V11m0-7.5a1.5 1.5 0 0 0-3 0V12m6-1a1.5 1.5 0 0 1 3 0v3c0 3.5-2.5 6-6 6s-5-1.8-6.6-4.6L4 12.6c-.4-.8.1-1.6.9-1.8.6-.1 1.2.2 1.5.7L8 14V6"/></svg>' +
       '<h3 class="font-semibold text-sm">Little Hands</h3>' +
       '<span id="soLhKeyName" class="text-[11px] mono text-teal-300"></span>' +
+      '<select id="soLhVoice" aria-label="Little Hands sound" class="h-8 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs">' +
+        [['soft_keys','Soft Keys'],['music_box','Music Box'],['kalimba','Kalimba'],['velvet_piano','Velvet Piano'],['rhodes_glow','Rhodes Glow'],['track','Track voice']]
+          .map(([v,l]) => '<option value="' + v + '">' + l + '</option>').join('') +
+      '</select>' +
       '<div class="flex-1"></div>' +
       '<button id="soLhBtn" class="h-8 w-8 grid place-items-center rounded-lg bg-zinc-900 border border-zinc-800" aria-label="Hold to unlock effects">' +
         '<svg class="so-lh-lock" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"></svg>' +
@@ -1745,6 +1768,11 @@ function soBuildLittleHands() {
     el.textContent = SO_NOTES12[soKeyRoot] + ' ' + (sc === 'Chromatic' ? 'Pentatonic' : sc);
   };
   updKeyName();
+  const lhVoiceSel = $('#soLhVoice');
+  if (lhVoiceSel) {
+    lhVoiceSel.value = soLhVoice;
+    lhVoiceSel.onchange = () => { soLhVoice = lhVoiceSel.value; try { localStorage.setItem('so-lh-voice', soLhVoice); } catch (e) {} soLhPlay(12); };
+  }
   const scaleSel = $('#scale'); if (scaleSel) scaleSel.addEventListener('change', () => { updKeyName(); soRenderLhKeys(); });
   const keySel = $('#soKey'); if (keySel) keySel.addEventListener('change', () => { updKeyName(); soRenderLhKeys(); });
 
@@ -7486,7 +7514,7 @@ async function soProjCapture() {
     },
     ext: {
       meta: soSamples.map(s => ({ id: s.id, name: s.name, dur: s.dur, kind: s.kind, target: s.target,
-        offset: s.offset, length: s.length, gain: s.gain, rootNote: s.rootNote })),
+        offset: s.offset, length: s.length, gain: s.gain, rootNote: s.rootNote, fadeIn: s.fadeIn || 0, fadeOut: s.fadeOut || 0, reverse: !!s.reverse, pitchSemi: s.pitchSemi || 0, loop: !!s.loop })),
       instBuffers: instSer, sampleBuffers,
       voices: Object.assign({}, soTrackVoices),
       bend: soBendSerialize(), play: soPlaySerialize(), boards: soBoardsSerialize(),
@@ -10434,6 +10462,422 @@ SO.tracks = {
 };
 
 
+/* ================= 18. Beatbox + sample editor + producer overview =================
+   Beatbox: record, rule-based hit detection/classification (spectral
+   features, no AI), slice to one-shots on drum rows, optional quantize
+   into the pattern. Sample editor: waveform, trim, fades, gain,
+   normalize, reverse, pitch, loop, root note for pitched playback.
+   Edits are non-destructive metadata on the sample (undoable in the
+   editor) and honored by drum + instrument playback. */
+let soBbRec = null;
+let soBbHits = [];   // {t, cls, vel, sampleId}
+function soSampleDefaults(s) {
+  if (s.fadeIn == null) s.fadeIn = 0;
+  if (s.fadeOut == null) s.fadeOut = 0;
+  if (s.reverse == null) s.reverse = false;
+  if (s.pitchSemi == null) s.pitchSemi = 0;
+  if (s.loop == null) s.loop = false;
+  return s;
+}
+function soSampleBuffer(s) {
+  if (!s.reverse) return s.buffer;
+  if (!s._revBuf) {
+    const b = s.buffer, rev = audioCtx.createBuffer(b.numberOfChannels, b.length, b.sampleRate);
+    for (let c = 0; c < b.numberOfChannels; c++) {
+      const d = b.getChannelData(c), r = rev.getChannelData(c);
+      for (let i = 0; i < d.length; i++) r[i] = d[d.length - 1 - i];
+    }
+    s._revBuf = rev;
+  }
+  return s._revBuf;
+}
+/* Shared envelope: fade in/out around the trimmed region. */
+function soSampleEnv(g, time, len, peak, s) {
+  const fi = Math.min(s.fadeIn || 0, len * 0.9);
+  const fo = Math.min(s.fadeOut || 0, len * 0.9);
+  g.gain.setValueAtTime(fi > 0.001 ? 0.0001 : peak, time);
+  if (fi > 0.001) g.gain.linearRampToValueAtTime(peak, time + fi);
+  const holdEnd = Math.max(time + fi, time + len - Math.max(fo, 0.01));
+  g.gain.setValueAtTime(peak, holdEnd);
+  g.gain.exponentialRampToValueAtTime(0.001, time + len);
+}
+async function soBbRecordToggle() {
+  const btn = $('#soBbRecord');
+  if (soBbRec) { soBbRecordStop(); return; }
+  await initAudio();
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  } catch (e) { toast('Mic unavailable'); return; }
+  const src = audioCtx.createMediaStreamSource(stream);
+  let capture;
+  try { capture = new AudioWorkletNode(audioCtx, 'bf-vb-capture'); }
+  catch (e) { stream.getTracks().forEach(t => t.stop()); toast('Recording unavailable'); return; }
+  const chunks = [];
+  capture.port.onmessage = e => chunks.push(e.data);
+  src.connect(capture);
+  soBbRec = { stream, src, capture, chunks, startedAt: audioCtx.currentTime };
+  if (btn) { btn.textContent = 'Stop'; btn.style.background = '#dc2626'; btn.style.color = '#fff'; }
+  const st = $('#soBbState'); if (st) st.textContent = 'Beatbox now - kick, snare, hat...';
+}
+function soBbRecordStop() {
+  if (!soBbRec) return;
+  const total = soBbRec.chunks.reduce((a, c) => a + c.length, 0);
+  const raw = new Float32Array(total);
+  let o = 0;
+  soBbRec.chunks.forEach(c => { raw.set(c.subarray(0, Math.min(c.length, total - o)), o); o += c.length; });
+  soBbRec.stream.getTracks().forEach(t => t.stop());
+  try { soBbRec.src.disconnect(); } catch (e) {}
+  soBbRec = null;
+  const btn = $('#soBbRecord');
+  if (btn) { btn.textContent = 'Record beatbox'; btn.style.background = ''; btn.style.color = ''; }
+  const buf = audioCtx.createBuffer(1, Math.max(1, raw.length), audioCtx.sampleRate);
+  buf.getChannelData(0).set(raw);
+  soBbAnalyze(buf);
+}
+/* Onset detection: short-time energy with adaptive threshold.
+   Classification by spectral features of the first 60 ms:
+   low-band (<180 Hz) energy ratio + zero-crossing rate + decay.
+   Kick = low-heavy, hat = high ZCR + short, snare = the rest. */
+function soBbAnalyze(buf) {
+  const d = buf.getChannelData(0), sr = buf.sampleRate;
+  const hop = Math.floor(sr * 0.005), win = Math.floor(sr * 0.02);
+  const frames = [];
+  for (let i = 0; i + win < d.length; i += hop) {
+    let e = 0;
+    for (let j = 0; j < win; j += 2) e += d[i + j] * d[i + j];
+    frames.push(Math.sqrt(e / (win / 2)));
+  }
+  const hits = [];
+  let lastHit = -100;
+  for (let i = 2; i < frames.length - 2; i++) {
+    const prev = (frames[i - 2] + frames[i - 1]) / 2;
+    if (frames[i] > 0.06 && frames[i] > prev * 2.2 + 0.03 && i - lastHit > 14) {
+      hits.push({ frame: i, t: i * hop / sr, vel: Math.min(1, frames[i] * 2.5) });
+      lastHit = i;
+    }
+  }
+  soBbHits = hits.map((h, idx) => {
+    const start = Math.floor(h.t * sr);
+    const nextT = idx + 1 < hits.length ? hits[idx + 1].t : buf.duration;
+    const sliceDur = Math.min(0.45, Math.max(0.06, nextT - h.t));
+    const cls = soBbClassify(d, start, sr);
+    const len = Math.floor(sliceDur * sr);
+    const slice = audioCtx.createBuffer(1, len, sr);
+    const sd = slice.getChannelData(0);
+    for (let i = 0; i < len; i++) {
+      const v = d[start + i] || 0;
+      const fade = i > len - sr * 0.01 ? (len - i) / (sr * 0.01) : 1;
+      sd[i] = v * fade;
+    }
+    const s = soSampleDefaults({
+      id: 'so' + (++soSeq), name: 'Beatbox ' + cls + ' ' + (idx + 1),
+      dur: sliceDur, kind: null, target: null, offset: 0, length: sliceDur,
+      gain: 1, rootNote: 0, buffer: slice,
+    });
+    soSamples.push(s);
+    return { t: h.t, cls, vel: h.vel, sampleId: s.id };
+  });
+  /* Assign the strongest slice of each class to its drum row. */
+  const rowFor = { kick: 'kick', snare: 'snare', hat: 'chat' };
+  for (const cls of ['kick', 'snare', 'hat']) {
+    const best = soBbHits.filter(h => h.cls === cls).sort((a, b) => b.vel - a.vel)[0];
+    if (best) {
+      const s = soSamples.find(x => x.id === best.sampleId);
+      if (s) soSetSampleTarget(s, rowFor[cls]);
+    }
+  }
+  renderSampleList();
+  soBbRender();
+  const st = $('#soBbState');
+  if (st) st.textContent = soBbHits.length
+    ? soBbHits.length + ' hits: ' + ['kick', 'snare', 'hat'].map(c =>
+        soBbHits.filter(h => h.cls === c).length + ' ' + c).join(', ') + '. Slices in Samples.'
+    : 'No hits heard. Get closer and hit harder.';
+  return soBbHits;
+}
+function soBbClassify(d, start, sr) {
+  const len = Math.min(Math.floor(sr * 0.06), d.length - start);
+  if (len < 256) return 'snare';
+  let zc = 0, lowE = 0, totE = 0, prev = d[start];
+  /* one-pole lowpass ~180 Hz for low-band energy */
+  const a = 1 - Math.exp(-2 * Math.PI * 180 / sr);
+  let lp = 0;
+  for (let i = 0; i < len; i++) {
+    const v = d[start + i];
+    if ((v >= 0) !== (prev >= 0)) zc++;
+    prev = v;
+    lp += a * (v - lp);
+    lowE += lp * lp;
+    totE += v * v;
+  }
+  const zcr = zc / len;
+  const lowRatio = totE > 0 ? lowE / totE : 0;
+  /* decay: hat dies fast, snare body sustains */
+  let earlyE = 0, lateE = 0;
+  const eLen = Math.min(Math.floor(sr * 0.04), d.length - start);
+  const lStart = start + Math.floor(sr * 0.05), lLen = Math.min(Math.floor(sr * 0.05), d.length - lStart);
+  for (let i = 0; i < eLen; i++) earlyE += d[start + i] * d[start + i];
+  for (let i = 0; i < Math.max(0, lLen); i++) lateE += d[lStart + i] * d[lStart + i];
+  const decay = earlyE > 0 ? Math.sqrt((lateE / Math.max(1, lLen)) / (earlyE / Math.max(1, eLen))) : 0;
+  if (lowRatio > 0.45 && zcr < 0.08) return 'kick';
+  if (zcr > 0.22 && lowRatio < 0.2 && decay < 0.35) return 'hat';
+  return 'snare';
+}
+function soBbQuantizeToPattern() {
+  if (!soBbHits.length) { toast('Record beatbox first'); return 0; }
+  const rowIdx = { kick: trackDefs.findIndex(t => t.id === 'kick'),
+    snare: trackDefs.findIndex(t => t.id === 'snare'),
+    hat: trackDefs.findIndex(t => t.id === 'chat') };
+  const stepDur = 60 / bpm / 4;
+  const totalSteps = patternLengthBars * 16;
+  let placed = 0;
+  soBbHits.forEach(h => {
+    const step = Math.round(h.t / stepDur) % totalSteps;
+    const r = rowIdx[h.cls];
+    if (r < 0 || !pattern[r]) return;
+    while (pattern[r].length <= step) pattern[r].push(0);
+    pattern[r][step] = Math.max(pattern[r][step] || 0, Math.round(h.vel * 100) / 100);
+    placed++;
+  });
+  renderSequencer();
+  toast(placed + ' hits in pattern');
+  return placed;
+}
+function soBbRender() {
+  const el = $('#soBbHits');
+  if (!el) return;
+  el.innerHTML = soBbHits.map((h, i) =>
+    '<span style="display:inline-flex;align-items:center;gap:4px;padding:4px 8px;border-radius:999px;background:#18181b;border:1px solid #27272a;font-size:12px;color:#d4d4d8">' +
+    h.cls + ' ' + h.t.toFixed(2) + 's' +
+    '<button data-bb-edit="' + h.sampleId + '" style="color:#6ee7b7;font-weight:600">Edit</button></span>').join(' ');
+  el.querySelectorAll('[data-bb-edit]').forEach(b => b.onclick = () => {
+    const s = soSamples.find(x => x.id === b.dataset.bbEdit);
+    if (s) soSampleEditorOpen(s);
+  });
+}
+
+/* ---------- sample editor ---------- */
+let soSeSample = null, soSeUndo = null;
+function soSampleEditorOpen(s) {
+  if (!s) return;
+  soSampleDefaults(s);
+  soSeSample = s;
+  soSeUndo = JSON.parse(JSON.stringify({
+    offset: s.offset, length: s.length, gain: s.gain, fadeIn: s.fadeIn,
+    fadeOut: s.fadeOut, reverse: s.reverse, pitchSemi: s.pitchSemi,
+    loop: s.loop, rootNote: s.rootNote, name: s.name,
+  }));
+  let ov = $('#soSeOverlay');
+  if (!ov) {
+    ov = document.createElement('div');
+    ov.id = 'soSeOverlay';
+    ov.style.cssText = 'position:fixed;inset:0;z-index:95;background:rgba(0,0,0,.65);display:flex;align-items:flex-end;justify-content:center';
+    document.body.appendChild(ov);
+    ov.addEventListener('click', e => { if (e.target === ov) soSampleEditorClose(); });
+  }
+  ov.style.display = 'flex';
+  soSeRender();
+}
+function soSampleEditorClose() {
+  const ov = $('#soSeOverlay');
+  if (ov) ov.style.display = 'none';
+  soSeSample = null;
+  renderSampleList();
+}
+function soSeRender() {
+  const ov = $('#soSeOverlay'), s = soSeSample;
+  if (!ov || !s) return;
+  const slider = (id, label, min, max, step, val, fmt) =>
+    '<div style="display:flex;align-items:center;gap:8px;margin:6px 0">' +
+    '<span style="min-width:76px;font-size:13px;color:#a1a1aa">' + label + '</span>' +
+    '<input id="' + id + '" type="range" min="' + min + '" max="' + max + '" step="' + step + '" value="' + val +
+    '" style="flex:1;height:44px;accent-color:#059669">' +
+    '<span id="' + id + 'Val" style="min-width:56px;text-align:right;font-size:13px;color:#fff;font-weight:600">' + fmt + '</span></div>';
+  ov.innerHTML =
+    '<div role="dialog" aria-label="Sample editor" style="background:#09090b;border:1px solid #27272a;border-bottom:none;border-radius:20px 20px 0 0;width:100%;max-width:560px;max-height:90dvh;overflow-y:auto;padding:16px">' +
+      '<div style="display:flex;align-items:center;gap:8px;margin-bottom:8px">' +
+        '<input id="soSeName" type="text" value="' + soEsc(s.name) + '" style="flex:1;min-width:100px;height:44px;padding:0 12px;border-radius:12px;background:#18181b;border:1px solid #27272a;color:#fff;font-size:15px;font-weight:600">' +
+        '<button id="soSeClose" aria-label="Close editor" style="min-width:48px;min-height:48px;border-radius:12px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:18px">✕</button>' +
+      '</div>' +
+      '<canvas id="soSeWave" width="520" height="110" style="width:100%;border-radius:12px;background:#000;border:1px solid #18181b"></canvas>' +
+      slider('soSeStart', 'Start', 0, Math.max(0.01, s.dur - 0.02).toFixed(3), 0.005, s.offset, s.offset.toFixed(2) + 's') +
+      slider('soSeLen', 'Length', 0.02, Math.max(0.02, s.dur).toFixed(3), 0.005, Math.min(s.length, s.dur - s.offset), Math.min(s.length, s.dur - s.offset).toFixed(2) + 's') +
+      slider('soSeFadeIn', 'Fade in', 0, 1, 0.01, s.fadeIn, Math.round(s.fadeIn * 1000) + 'ms') +
+      slider('soSeFadeOut', 'Fade out', 0, 1, 0.01, s.fadeOut, Math.round(s.fadeOut * 1000) + 'ms') +
+      slider('soSeGain', 'Gain', 0, 2, 0.01, s.gain, Math.round(s.gain * 100) + '%') +
+      slider('soSePitch', 'Pitch', -12, 12, 1, s.pitchSemi, (s.pitchSemi > 0 ? '+' : '') + s.pitchSemi + ' st') +
+      '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">' +
+        '<button id="soSePlay" style="' + SO_TT_BTN_ON + '">Play</button>' +
+        '<button id="soSeReverse" aria-pressed="' + s.reverse + '" style="' + (s.reverse ? SO_TT_BTN_ON : SO_TT_BTN) + '">Reverse</button>' +
+        '<button id="soSeLoop" aria-pressed="' + s.loop + '" style="' + (s.loop ? SO_TT_BTN_ON : SO_TT_BTN) + '">Loop</button>' +
+        '<button id="soSeNormalize" style="' + SO_TT_BTN + '">Normalize</button>' +
+        '<button id="soSeUndo" style="' + SO_TT_BTN + '">Undo edits</button>' +
+      '</div>' +
+      '<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px">' +
+        '<span style="min-width:76px;font-size:13px;color:#a1a1aa">Root note</span>' +
+        '<select id="soSeRoot" style="height:44px;border-radius:12px;background:#18181b;border:1px solid #27272a;color:#d4d4d8;padding:0 8px">' +
+        Array.from({ length: 24 }, (_, i) => '<option value="' + i + '"' + (s.rootNote === i ? ' selected' : '') + '>' +
+          SO_NOTES12[i % 12] + (4 + Math.floor(i / 12)) + '</option>').join('') +
+        '</select>' +
+        '<select id="soSeAssign" style="height:44px;border-radius:12px;background:#18181b;border:1px solid #27272a;color:#d4d4d8;padding:0 8px">' +
+          '<option value="">Not assigned</option>' +
+          '<optgroup label="Drums">' + SO_DRUM_IDS().map(id => {
+            const def = trackDefs.find(t => t.id === id);
+            return '<option value="' + id + '"' + (s.target === id ? ' selected' : '') + '>' + soEsc((def && def.name) || id) + '</option>';
+          }).join('') + '</optgroup>' +
+          '<optgroup label="Pitched">' + SO_SYNTH_IDS.map(id =>
+            '<option value="' + id + '"' + (s.target === id ? ' selected' : '') + '>' + SO_SYNTH_LABELS[id] + '</option>').join('') + '</optgroup>' +
+        '</select>' +
+      '</div>' +
+      '<div style="font-size:12px;color:#71717a;margin-top:8px">Assign to a pitched track to play it across the piano roll, Little Hands and fretboard. Root note is the pitch you recorded.</div>' +
+    '</div>';
+  soSeDrawWave();
+  const on = (id, fn) => { const el = ov.querySelector(id); if (el) fn(el); };
+  on('#soSeClose', el => el.onclick = soSampleEditorClose);
+  on('#soSeName', el => el.onchange = () => { s.name = el.value.trim() || s.name; });
+  const bind = (id, get, set, fmt) => on(id, el => el.oninput = () => {
+    set(Number(el.value));
+    const v = ov.querySelector(id + 'Val'); if (v) v.textContent = fmt(get());
+    soSeDrawWave();
+  });
+  bind('#soSeStart', () => s.offset, v => { s.offset = v; }, v => v.toFixed(2) + 's');
+  bind('#soSeLen', () => s.length, v => { s.length = v; }, v => v.toFixed(2) + 's');
+  bind('#soSeFadeIn', () => s.fadeIn, v => { s.fadeIn = v; }, v => Math.round(v * 1000) + 'ms');
+  bind('#soSeFadeOut', () => s.fadeOut, v => { s.fadeOut = v; }, v => Math.round(v * 1000) + 'ms');
+  bind('#soSeGain', () => s.gain, v => { s.gain = v; }, v => Math.round(v * 100) + '%');
+  bind('#soSePitch', () => s.pitchSemi, v => { s.pitchSemi = v; }, v => (v > 0 ? '+' : '') + v + ' st');
+  on('#soSePlay', el => el.onclick = () => soSePlay());
+  on('#soSeReverse', el => el.onclick = () => { s.reverse = !s.reverse; s._revBuf = null; soSeRender(); });
+  on('#soSeLoop', el => el.onclick = () => { s.loop = !s.loop; soSeRender(); });
+  on('#soSeNormalize', el => el.onclick = () => {
+    const d = s.buffer.getChannelData(0);
+    let peak = 0;
+    for (let i = 0; i < d.length; i += 2) peak = Math.max(peak, Math.abs(d[i]));
+    if (peak > 0.001) { s.gain = Math.min(2, 0.95 / peak); toast('Gain ' + Math.round(s.gain * 100) + '%'); soSeRender(); }
+  });
+  on('#soSeUndo', el => el.onclick = () => {
+    if (soSeUndo) { Object.assign(s, soSeUndo); s._revBuf = null; soSeRender(); }
+  });
+  on('#soSeRoot', el => el.onchange = () => { s.rootNote = Number(el.value); });
+  on('#soSeAssign', el => el.onchange = () => { soSetSampleTarget(s, el.value || null); renderSampleList(); });
+}
+function soSeDrawWave() {
+  const cv = $('#soSeWave'), s = soSeSample;
+  if (!cv || !s || !s.buffer) return;
+  const g = cv.getContext('2d'), W = cv.width, H = cv.height;
+  g.clearRect(0, 0, W, H);
+  const peaks = soVbPeaks(soSampleBuffer(s), W);
+  const x0 = s.offset / s.dur * W, x1 = Math.min(1, (s.offset + s.length) / s.dur) * W;
+  for (let x = 0; x < W; x++) {
+    const p = peaks[x] || 0;
+    const inRegion = x >= x0 && x <= x1;
+    let alpha = inRegion ? 1 : 0.25;
+    if (inRegion && s.fadeIn > 0) alpha *= Math.min(1, (x - x0) / Math.max(1, s.fadeIn / s.dur * W));
+    if (inRegion && s.fadeOut > 0) alpha *= Math.min(1, (x1 - x) / Math.max(1, s.fadeOut / s.dur * W));
+    g.fillStyle = 'rgba(52,211,153,' + alpha.toFixed(2) + ')';
+    const hh = Math.max(1, p * (H - 8));
+    g.fillRect(x, (H - hh) / 2, 1, hh);
+  }
+  g.strokeStyle = '#f59e0b';
+  g.strokeRect(x0, 1, Math.max(2, x1 - x0), H - 2);
+}
+async function soSePlay(ctx2, dest) {
+  const s = soSeSample;
+  if (!s) return null;
+  const ctx = ctx2 || (await initAudio(), audioCtx);
+  const buf = soSampleBuffer(s);
+  const src = ctx.createBufferSource(); src.buffer = buf;
+  src.playbackRate.value = Math.pow(2, (s.pitchSemi || 0) / 12);
+  src.loop = !!s.loop;
+  const off = Math.min(s.offset, buf.duration - 0.01);
+  const len = Math.max(0.02, Math.min(s.length, buf.duration - off));
+  if (s.loop) { src.loopStart = off; src.loopEnd = off + len; }
+  const g = ctx.createGain();
+  soSampleEnv(g, ctx.currentTime, s.loop ? len * 2 : len / src.playbackRate.value, s.gain, s);
+  src.connect(g); g.connect(dest || masterGain);
+  src.start(0, off, s.loop ? len * 2 : len);
+  return src;
+}
+
+/* ---------- producer overview: waveform per track, tap to edit ---------- */
+function soProducerRender() {
+  const host = $('#soProducer');
+  if (!host) return;
+  const rows = [];
+  const drumPeaks = soTlWaveData('Drums');
+  rows.push({ label: 'Drums', peaks: drumPeaks, tab: 'seq' });
+  SO_SYNTH_IDS.forEach(id => rows.push({ label: SO_SYNTH_LABELS[id], peaks: soTlWaveData(id), tab: 'piano', track: id }));
+  soTt.tracks.forEach(t => {
+    const keeper = soTtKeeper(t);
+    rows.push({ label: t.name, peaks: keeper && keeper.buffer ? soVbPeaks(keeper.buffer, 256) : new Float32Array(256),
+      tab: 'tracks', trackId: t.id });
+  });
+  host.innerHTML = '<div style="font-size:12px;font-weight:700;letter-spacing:.08em;color:#71717a;text-transform:uppercase;margin-bottom:6px">Producer</div>' +
+    rows.map((r, i) =>
+      '<button data-prod="' + i + '" style="display:flex;align-items:center;gap:8px;width:100%;min-height:44px;text-align:left;border-radius:10px;padding:4px 8px;margin-bottom:4px;background:#09090b;border:1px solid #18181b">' +
+      '<span style="min-width:76px;font-size:13px;font-weight:600;color:#e4e4e7">' + soEsc(r.label) + '</span>' +
+      '<canvas data-prod-wave="' + i + '" width="512" height="32" style="flex:1;min-width:0;height:32px"></canvas></button>').join('');
+  rows.forEach((r, i) => {
+    const cv = host.querySelector('[data-prod-wave="' + i + '"]');
+    if (!cv) return;
+    const g = cv.getContext('2d');
+    g.fillStyle = '#34d399';
+    const peaks = r.peaks, per = cv.width / peaks.length;
+    for (let x = 0; x < peaks.length; x++) {
+      const hh = Math.max(1, (peaks[x] || 0) * 30);
+      g.fillRect(x * per, 16 - hh / 2, Math.max(1, per - 0.5), hh);
+    }
+  });
+  host.querySelectorAll('[data-prod]').forEach(b => b.onclick = () => {
+    const r = rows[Number(b.dataset.prod)];
+    if (r.track) {
+      currentPianoTrack = r.track;
+      const sel = $('#pianoTrack'); if (sel) sel.value = r.track;
+      if (typeof drawPianoNotes === 'function') drawPianoNotes();
+    }
+    if (r.trackId) { soTt.sel = r.trackId; soTtRender(); }
+    const tabBtn = document.querySelector('[data-tab="' + r.tab + '"]');
+    if (tabBtn) tabBtn.click();
+  });
+}
+function soBuildBeatbox() {
+  const panel = $('#soSamples');
+  if (panel && !$('#soBeatbox')) {
+    const bb = document.createElement('div');
+    bb.id = 'soBeatbox';
+    bb.className = 'mb-4 p-3 rounded-2xl bg-zinc-950/70 border border-zinc-900';
+    bb.innerHTML =
+      '<div class="flex items-center gap-2 flex-wrap">' +
+        '<h3 class="font-semibold text-sm">Beatbox</h3>' +
+        '<button id="soBbRecord" style="' + SO_TT_BTN + '">Record beatbox</button>' +
+        '<button id="soBbQuantize" style="' + SO_TT_BTN + '">Hits to pattern</button>' +
+        '<span id="soBbState" class="text-[11px] text-zinc-500">Record hits, they slice onto kick / snare / hat.</span>' +
+      '</div>' +
+      '<div id="soBbHits" style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap"></div>';
+    panel.parentNode.insertBefore(bb, panel.nextSibling);
+    $('#soBbRecord').onclick = soBbRecordToggle;
+    $('#soBbQuantize').onclick = soBbQuantizeToPattern;
+  }
+  const proj = $('#tab-project');
+  if (proj && !$('#soProducer')) {
+    const host = document.createElement('div');
+    host.id = 'soProducer';
+    host.style.cssText = 'margin:12px;padding:12px;border-radius:16px;background:rgba(9,9,11,.7);border:1px solid #18181b';
+    const inner = proj.firstElementChild || proj;
+    inner.insertBefore(host, inner.firstChild);
+    soProducerRender();
+    setInterval(() => { if (!$('#tab-project').classList.contains('hidden')) soProducerRender(); }, 4000);
+  }
+}
+SO.beatbox = {
+  analyze: soBbAnalyze, classify: soBbClassify, hits: () => soBbHits,
+  quantize: soBbQuantizeToPattern, recordToggle: soBbRecordToggle,
+};
+SO.sampleEditor = { open: soSampleEditorOpen, close: soSampleEditorClose, play: soSePlay, current: () => soSeSample };
+SO.producer = { render: soProducerRender };
+
+
 /* ================= Settings — dynamics, display, layout =================
    Kyle, Dec 26 2026: mobile-friendly dynamics (Off / 25 / 50 / 75 / 100%
    velocity, desktop too), a Settings specificity switch to the fine
@@ -10728,6 +11172,7 @@ soBuildTapTempo();
 soBuildScope();
 soBuildTimeline();
 soBuildTracks();
+soBuildBeatbox();
 soBuildSettings();
 renderSampleList();
 soJamInit();
