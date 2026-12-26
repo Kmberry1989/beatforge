@@ -4,6 +4,13 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Sounding Out — Studio</title>
+<meta name="theme-color" content="#050507">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+<link rel="apple-touch-icon" href="icon-192.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <script src="https://cdn.tailwindcss.com"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
@@ -133,6 +140,10 @@
         <span id="cpuText" class="mono text-[11px] text-zinc-400 w-[32px]">8%</span>
       </div>
 
+      <button id="installBtn" class="hidden max-sm:!hidden h-8 px-2.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium items-center gap-1.5 transition">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 3v12m0 0 4-4m-4 4-4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+        <span>Install</span>
+      </button>
       <button id="midiBtn" class="h-8 px-2.5 rounded-lg bg-zinc-900 border border-zinc-800 hover:bg-zinc-800 text-xs flex items-center gap-1.5 transition" title="USB MIDI">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
         <span class="hidden lg:inline">MIDI</span>
@@ -1729,5 +1740,30 @@ window.addEventListener('load', ()=>{ renderMixer(); }); // pre-render UI
 </script>
   <script src="../firebase-config.js"></script>
   <script src="sounding-out.js"></script>
+  <script>
+    /* Installable PWA: offline shell + Install button (Chrome/Edge/Android).
+       iPhone Safari ignores beforeinstallprompt; Add to Home Screen works there. */
+    if ('serviceWorker' in navigator) navigator.serviceWorker.register('./sw.js').catch(() => {});
+    (() => {
+      const btn = document.getElementById('installBtn');
+      let deferred = null;
+      const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+      if (standalone) return;
+      addEventListener('beforeinstallprompt', e => {
+        e.preventDefault();
+        deferred = e;
+        btn.classList.remove('hidden');
+        btn.classList.add('flex');
+      });
+      btn.onclick = async () => {
+        if (!deferred) return;
+        deferred.prompt();
+        const choice = await deferred.userChoice.catch(() => null);
+        deferred = null;
+        if (choice && choice.outcome === 'accepted') { btn.classList.add('hidden'); btn.classList.remove('flex'); }
+      };
+      addEventListener('appinstalled', () => { btn.classList.add('hidden'); btn.classList.remove('flex'); });
+    })();
+  </script>
 </body>
 </html>

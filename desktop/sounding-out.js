@@ -82,12 +82,14 @@ function soBuildSamplePanel() {
     '<div class="flex items-center gap-2 flex-wrap">' +
       '<h3 class="font-semibold text-sm">Samples</h3>' +
       '<button id="soImportBtn" class="h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs">Import audio</button>' +
+      '<button id="soRecordBtn" class="h-7 px-2.5 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-red-500"></span><span id="soRecordLabel">Record sample</span></button>' +
       '<input id="soFileInput" type="file" accept="audio/*,.wav,.mp3,.ogg,.m4a,.webm,.flac" multiple class="hidden">' +
       '<span class="text-[11px] text-zinc-500">Drop audio files here, or on a drum row. Assign to a drum row or a synth track.</span>' +
     '</div>' +
     '<div id="soSampleList" class="mt-2 space-y-2"></div>';
   seq.parentNode.insertBefore(panel, seq);
   $('#soImportBtn').onclick = () => $('#soFileInput').click();
+  $('#soRecordBtn').onclick = soToggleRecordSample;
   $('#soFileInput').onchange = e => { soImportFiles(e.target.files); e.target.value = ''; };
   panel.addEventListener('dragover', e => { e.preventDefault(); panel.classList.add('border-emerald-500/50'); });
   panel.addEventListener('dragleave', () => panel.classList.remove('border-emerald-500/50'));
@@ -117,6 +119,49 @@ async function soImportFiles(fileList) {
     } catch (e) { toast('Could not decode: ' + file.name); }
   }
   if (added) { renderSampleList(); toast('Imported ' + added + ' file' + (added > 1 ? 's' : '')); }
+}
+
+/* Create your own sample: mic capture lands in the same list as an import,
+   assignable to any drum row and persisted by the same autosave path. */
+let soSampleRecorder = null;
+async function soToggleRecordSample() {
+  const btn = $('#soRecordBtn'), label = $('#soRecordLabel');
+  if (soSampleRecorder && soSampleRecorder.state !== 'inactive') { soSampleRecorder.stop(); return; }
+  await initAudio();
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    toast('Microphone access denied or unavailable.');
+    return;
+  }
+  const chunks = [];
+  soSampleRecorder = new MediaRecorder(stream);
+  soSampleRecorder.ondataavailable = e => { if (e.data.size) chunks.push(e.data); };
+  soSampleRecorder.onstop = async () => {
+    stream.getTracks().forEach(t => t.stop());
+    soSampleRecorder = null;
+    if (label) label.textContent = 'Record sample';
+    if (btn) btn.classList.remove('border-red-500/60', 'text-red-300');
+    try {
+      const blob = new Blob(chunks, { type: chunks[0] ? chunks[0].type : 'audio/webm' });
+      const buf = await audioCtx.decodeAudioData(await blob.arrayBuffer());
+      const n = soSamples.filter(s => /^Recorded sample \d+$/.test(s.name)).length + 1;
+      const s = {
+        id: 'so' + (++soSeq), name: 'Recorded sample ' + n, dur: buf.duration,
+        kind: null, target: null, offset: 0, length: buf.duration,
+        gain: 1, rootNote: 0, buffer: buf,
+      };
+      const free = SO_DRUM_IDS().find(id => !customBuffers[id] && !soSamples.some(x => x.target === id));
+      if (free) soSetSampleTarget(s, free);
+      soSamples.push(s);
+      renderSampleList();
+      toast('Sample recorded');
+    } catch (e) { toast('Could not decode recording'); }
+  };
+  soSampleRecorder.start();
+  if (label) label.textContent = 'Stop';
+  if (btn) btn.classList.add('border-red-500/60', 'text-red-300');
 }
 
 function soSetSampleTarget(s, target) {
@@ -247,6 +292,13 @@ async function soLoadExtension() {
   const req = tx.objectStore('projects').get('autosave-so');
   const data = await new Promise(res => { req.onsuccess = () => res(req.result); req.onerror = () => res(null); });
   if (!data) return;
+  /* Host loadProjectDB finishes inside its own onsuccess, after this runs —
+     wait for the drum buffers it restores before matching metadata to them. */
+  for (let i = 0; i < 40; i++) {
+    const waiting = (data.meta || []).some(m => m.kind === 'drum' && m.target && !customBuffers[m.target]);
+    if (!waiting) break;
+    await new Promise(r => setTimeout(r, 100));
+  }
   soSamples = []; soInstBuffers = {};
   if (data.instBuffers) {
     for (const id in data.instBuffers) {
