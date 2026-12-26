@@ -5403,6 +5403,1307 @@ SO.dj = {
   },
   ensureAudio: soDjEnsureAudio,
 };
+
+/* ================= 14. Vocal Booth =================
+   Takes first: count-in + loop recording over the playing project, takes
+   stacked per pass, per-bar comping into a keeper lane, latency
+   compensation onto the grid. Then: vocal chain (auto tune / de-ess /
+   comp / EQ / doubler / reverb / delay sends, presets, print or live),
+   harmony LAYERS as first-class tracks (generated in-key from the keeper,
+   recorded as their own take stacks, doubles, choir stacks — each with
+   mute/solo/volume/pan and its own chain preset), lyrics + guide melody
+   + pitch meter, and fun voices (vocoder / formant / chipmunk / monster
+   / megaphone). Takes + layers persist in IndexedDB; settings/lyrics in
+   localStorage. Mic never auto-starts; nothing seeded. */
+workletSources['bf-vb-capture'] = `
+class VbCapture extends AudioWorkletProcessor {
+  constructor() { super(); this.buf = new Float32Array(4096); this.n = 0; }
+  process(inputs) {
+    const inp = inputs[0][0];
+    if (inp) {
+      for (let i = 0; i < inp.length; i++) {
+        this.buf[this.n++] = inp[i];
+        if (this.n >= 4096) { this.port.postMessage(this.buf.slice(0)); this.n = 0; }
+      }
+    }
+    return true;
+  }
+}
+registerProcessor('bf-vb-capture', VbCapture);
+`;
+workletSources['bf-vb-shift'] = `
+class VbShift extends AudioWorkletProcessor {
+  static get parameterDescriptors() {
+    return [{ name: 'cents', defaultValue: 0, minValue: -2400, maxValue: 2400 }];
+  }
+  constructor() { super(); this.buf = new Float32Array(16384); this.w = 0; this.phase = 0; }
+  process(inputs, outputs, params) {
+    const inp = inputs[0][0], out = outputs[0][0];
+    if (!inp || !out) return true;
+    const cents = params.cents[0];
+    const D = 0.02, s = Math.pow(2, cents / 1200);
+    const f = Math.min(24, Math.max(0.2, Math.abs(s - 1) / D));
+    const sign = s >= 1 ? 1 : -1;
+    for (let i = 0; i < inp.length; i++) {
+      this.buf[this.w] = inp[i];
+      this.phase += f / sampleRate; if (this.phase >= 1) this.phase -= 1;
+      const saw = 2 * this.phase - 1;
+      const dly = (D / 2 + (D / 2) * saw * sign) * sampleRate;
+      let rp = this.w - dly; while (rp < 0) rp += 16384;
+      const i0 = Math.floor(rp), frac = rp - i0;
+      const a = this.buf[i0 % 16384], b = this.buf[(i0 + 1) % 16384];
+      out[i] = a + (b - a) * frac;
+      this.w = (this.w + 1) % 16384;
+    }
+    return true;
+  }
+}
+registerProcessor('bf-vb-shift', VbShift);
+`;
+
+const SO_VB_PRESETS = {
+  dry:       { name: 'Dry',       tune: 0,   deess: 0,   comp: 0,   eqLow: 0,  eqMid: 0,  eqHigh: 0, doubler: 0,   reverb: 0,   delay: 0 },
+  pop:       { name: 'Pop',       tune: 0.7, deess: 0.5, comp: 0.6, eqLow: -2, eqMid: 1,  eqHigh: 3, doubler: 0.25, reverb: 0.3, delay: 0.15 },
+  rap:       { name: 'Rap',       tune: 0.9, deess: 0.4, comp: 0.8, eqLow: 2,  eqMid: 2,  eqHigh: 1, doubler: 0.4,  reverb: 0.12, delay: 0.25 },
+  choir:     { name: 'Choir',     tune: 0.5, deess: 0.3, comp: 0.4, eqLow: -1, eqMid: 0,  eqHigh: 2, doubler: 0.7,  reverb: 0.65, delay: 0.1 },
+  robot:     { name: 'Robot',     tune: 1,   deess: 0.2, comp: 0.7, eqLow: -4, eqMid: 4,  eqHigh: 2, doubler: 0.5,  reverb: 0.2,  delay: 0.35 },
+  telephone: { name: 'Telephone', tune: 0,   deess: 0,   comp: 0.9, eqLow: -12, eqMid: 6, eqHigh: -12, doubler: 0,  reverb: 0,    delay: 0 },
+};
+const SO_VB_LAYER_KINDS = {
+  lead:   'Lead',
+  gen:    'Harmony',
+  rec:    'Recorded',
+  double: 'Double',
+  choir:  'Choir',
+};
+let soVb = {
+  layers: [],            // {id,name,kind,steps,detune,delayMs,voices,mute,solo,vol,pan,preset,takes:[],comp:{},collapsed}
+  recLayerId: null,      // layer recording targets
+  countIn: true, loopRec: true, monitor: false, guide: false, print: false,
+  punchOn: false, punchIn: 0, punchOut: 1,
+  nudgeMs: 0, latencyMs: 0,
+  chain: Object.assign({ preset: 'pop', fun: 'none', funAmt: 0.6 }, SO_VB_PRESETS.pop),
+  lyrics: '', lyricTimes: [], lyricTapNext: 0,
+  recording: false, keeperOn: false,
+};
+try {
+  const saved = JSON.parse(localStorage.getItem('so-vocal-booth') || 'null');
+  if (saved) {
+    Object.assign(soVb, saved);
+    soVb.recording = false; soVb.keeperOn = false;
+    (soVb.layers || []).forEach(l => { l.takes = []; l._render = null; });
+  }
+} catch (e) {}
+if (!soVb.layers.length) {
+  soVb.layers = [{ id: 'lead', name: 'Lead', kind: 'lead', steps: 0, detune: 0, delayMs: 0, voices: 6,
+    mute: false, solo: false, vol: 0.9, pan: 0, preset: 'pop', takes: [], comp: {}, collapsed: false }];
+}
+soVb.recLayerId = soVb.recLayerId || 'lead';
+let soVbMic = null;        // {stream, src, analyser, chain, monitorGain, timer}
+let soVbRec = null;        // recording session
+let soVbKeeper = null;     // {src, startTime, buffer}
+let soVbMixCache = null;   // {key, buffer}
+let soVbRenderSeq = 0;
+
+function soVbPersist() {
+  try {
+    const slim = Object.assign({}, soVb, {
+      recording: false, keeperOn: false,
+      layers: soVb.layers.map(l => Object.assign({}, l, { takes: undefined, _render: undefined })),
+    });
+    localStorage.setItem('so-vocal-booth', JSON.stringify(slim));
+  } catch (e) {}
+}
+function soVbLoopDur() { return patternLengthBars * 4 * 60 / bpm; }
+function soVbBarDur() { return 4 * 60 / bpm; }
+function soVbLayer(id) { return soVb.layers.find(l => l.id === id); }
+function soVbLead() { return soVb.layers.find(l => l.kind === 'lead') || soVb.layers[0]; }
+function soVbInvalidate() { soVbMixCache = null; soVb.layers.forEach(l => { if (l.kind !== 'rec' && l.kind !== 'lead') l._render = null; }); }
+
+/* ---------- IndexedDB take storage ---------- */
+let soVbDb = null;
+function soVbOpenDb() {
+  if (soVbDb) return Promise.resolve(soVbDb);
+  return new Promise((res, rej) => {
+    const rq = indexedDB.open('so-vocal-booth', 1);
+    rq.onupgradeneeded = () => { rq.result.createObjectStore('takes', { keyPath: 'id' }); };
+    rq.onsuccess = () => { soVbDb = rq.result; res(soVbDb); };
+    rq.onerror = () => rej(rq.error);
+  });
+}
+async function soVbStoreTake(take, layerId) {
+  try {
+    const db = await soVbOpenDb();
+    const ch = [];
+    for (let c = 0; c < take.buffer.numberOfChannels; c++) ch.push(take.buffer.getChannelData(c).slice(0));
+    await new Promise((res, rej) => {
+      const tx = db.transaction('takes', 'readwrite');
+      tx.objectStore('takes').put({ id: take.id, layerId, name: take.name, bpm: take.bpm, bars: take.bars,
+        sr: take.buffer.sampleRate, channels: ch, created: take.created });
+      tx.oncomplete = res; tx.onerror = () => rej(tx.error);
+    });
+  } catch (e) {}
+}
+async function soVbDeleteStoredTake(id) {
+  try {
+    const db = await soVbOpenDb();
+    await new Promise(res => {
+      const tx = db.transaction('takes', 'readwrite');
+      tx.objectStore('takes').delete(id);
+      tx.oncomplete = res; tx.onerror = res;
+    });
+  } catch (e) {}
+}
+async function soVbLoadTakes() {
+  try {
+    const db = await soVbOpenDb();
+    const rows = await new Promise((res, rej) => {
+      const rq = db.transaction('takes').objectStore('takes').getAll();
+      rq.onsuccess = () => res(rq.result || []); rq.onerror = () => rej(rq.error);
+    });
+    rows.sort((a, b) => a.created - b.created);
+    for (const row of rows) {
+      const layer = soVbLayer(row.layerId) || soVbLead();
+      if (!layer || layer.takes.some(t => t.id === row.id)) continue;
+      layer.takes.push({ id: row.id, name: row.name, bpm: row.bpm, bars: row.bars, created: row.created,
+        raw: { sr: row.sr, channels: row.channels }, buffer: null });
+    }
+    soVbMaterialize();
+    soVbRenderLayers();
+  } catch (e) {}
+}
+function soVbMaterialize() {
+  if (!audioCtx) return;
+  soVb.layers.forEach(l => l.takes.forEach(t => {
+    if (!t.buffer && t.raw) {
+      const len = t.raw.channels[0].length;
+      t.buffer = audioCtx.createBuffer(t.raw.channels.length, len, t.raw.sr);
+      t.raw.channels.forEach((d, c) => t.buffer.copyToChannel(d, c));
+      t.raw = null;
+    }
+  }));
+}
+
+/* ---------- DSP helpers ---------- */
+/* Granular pitch shift (overlap-add). Warbly on big shifts — honest
+   quality limit, fine for harmonies/doubles/fun voices. */
+function soVbPitchShiftData(data, sr, ratioFn) {
+  const N = data.length, out = new Float32Array(N), norm = new Float32Array(N);
+  const G = 1024, hop = 256;
+  const win = new Float32Array(G);
+  for (let i = 0; i < G; i++) win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (G - 1));
+  let read = 0;
+  for (let write = 0; write < N; write += hop) {
+    const ratio = typeof ratioFn === 'function' ? ratioFn(write / sr) : ratioFn;
+    const r0 = Math.floor(read);
+    for (let i = 0; i < G; i++) {
+      const wi = write + i;
+      if (wi >= N) break;
+      const ri = r0 + i;
+      const s = (ri >= 0 && ri < N) ? data[ri] : 0;
+      out[wi] += s * win[i];
+      norm[wi] += win[i];
+    }
+    read += hop * ratio;
+    if (read > N + G) read = N + G;
+  }
+  for (let i = 0; i < N; i++) if (norm[i] > 0.001) out[i] /= Math.max(norm[i], 0.6);
+  return out;
+}
+function soVbShiftBuffer(buf, ratioFn, ctx) {
+  const out = ctx.createBuffer(buf.numberOfChannels, buf.length, buf.sampleRate);
+  for (let c = 0; c < buf.numberOfChannels; c++) {
+    out.copyToChannel(soVbPitchShiftData(buf.getChannelData(c), buf.sampleRate, ratioFn), c);
+  }
+  return out;
+}
+/* Diatonic harmony: per-window pitch detect, target = scale steps away. */
+function soVbHarmonyBuffer(buf, steps, ctx) {
+  const sr = buf.sampleRate, data = buf.getChannelData(0);
+  const winSec = 0.09, ratios = [];
+  const scale = soScaleIntervals();
+  const degreeOf = midi => {
+    // position in scale (can exceed one octave), nearest scale tone
+    const near = soNearestScaleMidi(Math.round(midi));
+    let best = 0, bd = 1e9;
+    for (let oct = -3; oct <= 3; oct++) for (let i = 0; i < scale.length; i++) {
+      const cand = 60 + soKeyRoot + scale[i] + oct * 12;
+      if (Math.abs(cand - near) < bd) { bd = Math.abs(cand - near); best = oct * scale.length + i; }
+    }
+    return best;
+  };
+  const midiOfDegree = deg => {
+    const oct = Math.floor(deg / scale.length), i = ((deg % scale.length) + scale.length) % scale.length;
+    return 60 + soKeyRoot + scale[i] + oct * 12;
+  };
+  let lastRatio = Math.pow(2, (steps >= 0 ? 4 : -3) / 12);
+  const nWin = Math.ceil(buf.duration / winSec);
+  for (let w = 0; w < nWin; w++) {
+    const start = Math.floor(w * winSec * sr), len = Math.min(2048, data.length - start);
+    if (len < 512) { ratios.push(lastRatio); continue; }
+    const f = soDetectPitchFast(data.subarray(start, start + len), sr);
+    if (f) {
+      const midi = 69 + 12 * Math.log2(f / 440);
+      const target = midiOfDegree(degreeOf(midi) + steps);
+      lastRatio = Math.pow(2, (target - midi) / 12);
+    }
+    ratios.push(lastRatio);
+  }
+  return soVbShiftBuffer(buf, t => ratios[Math.min(ratios.length - 1, Math.floor(t / winSec))] || 1, ctx);
+}
+function soVbDelayDetuneBuffer(buf, delayMs, cents, ctx) {
+  const shifted = cents ? soVbShiftBuffer(buf, Math.pow(2, cents / 1200), ctx) : buf;
+  const out = ctx.createBuffer(shifted.numberOfChannels, shifted.length, shifted.sampleRate);
+  const off = Math.round(delayMs / 1000 * shifted.sampleRate);
+  for (let c = 0; c < shifted.numberOfChannels; c++) {
+    const src = shifted.getChannelData(c), dst = out.getChannelData(c);
+    for (let i = 0; i < dst.length; i++) {
+      const ri = i - off;
+      dst[i] = (ri >= 0 && ri < src.length) ? src[ri] : 0;
+    }
+  }
+  return out;
+}
+function soVbChoirBuffer(buf, voices, ctx) {
+  const sr = buf.sampleRate, nCh = 2;
+  const out = ctx.createBuffer(nCh, buf.length, sr);
+  const L = out.getChannelData(0), R = out.getChannelData(1);
+  const n = Math.max(2, Math.min(12, voices || 6));
+  for (let v = 0; v < n; v++) {
+    const cents = (v - (n - 1) / 2) * 7;                 // ±~18 cents spread
+    const delayMs = ((v * 37) % 29) - 14;                // ±14 ms timing spread
+    const pan = n === 1 ? 0 : (v / (n - 1)) * 2 - 1;    // wide
+    const copy = soVbDelayDetuneBuffer(buf, delayMs, cents, ctx);
+    const d = copy.getChannelData(0);
+    const gl = Math.cos((pan + 1) * Math.PI / 4) / Math.sqrt(n);
+    const gr = Math.sin((pan + 1) * Math.PI / 4) / Math.sqrt(n);
+    for (let i = 0; i < buf.length; i++) { L[i] += d[i] * gl * 1.6; R[i] += d[i] * gr * 1.6; }
+  }
+  return out;
+}
+function soVbWavBlob(buf) {
+  const nCh = Math.min(2, buf.numberOfChannels), sr = buf.sampleRate, len = buf.length;
+  const bytes = 44 + len * nCh * 2;
+  const ab = new ArrayBuffer(bytes), v = new DataView(ab);
+  const wstr = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  wstr(0, 'RIFF'); v.setUint32(4, bytes - 8, true); wstr(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, nCh, true);
+  v.setUint32(24, sr, true); v.setUint32(28, sr * nCh * 2, true);
+  v.setUint16(32, nCh * 2, true); v.setUint16(34, 16, true);
+  wstr(36, 'data'); v.setUint32(40, len * nCh * 2, true);
+  const chans = [];
+  for (let c = 0; c < nCh; c++) chans.push(buf.getChannelData(c));
+  let o = 44;
+  for (let i = 0; i < len; i++) for (let c = 0; c < nCh; c++) {
+    const s = soClamp(chans[c][i], -1, 1);
+    v.setInt16(o, s < 0 ? s * 0x8000 : s * 0x7fff, true); o += 2;
+  }
+  return new Blob([ab], { type: 'audio/wav' });
+}
+function soVbPeaks(buf, n) {
+  const d = buf.getChannelData(0), peaks = new Float32Array(n);
+  const per = Math.max(1, Math.floor(d.length / n));
+  for (let i = 0; i < n; i++) {
+    let m = 0;
+    for (let j = 0; j < per; j += Math.max(1, per >> 4)) m = Math.max(m, Math.abs(d[i * per + j] || 0));
+    peaks[i] = m;
+  }
+  return peaks;
+}
+
+/* ---------- vocal chain (live + offline) ---------- */
+function soVbChainCfg(presetId) {
+  const base = SO_VB_PRESETS[presetId] || SO_VB_PRESETS.pop;
+  if (presetId === soVb.chain.preset) return Object.assign({}, soVb.chain);
+  return Object.assign({ preset: presetId, fun: 'none', funAmt: 0.6 }, base);
+}
+/* Build chain in any context. tuneCurve: [{t,cents}] for offline print;
+   live steering sets .centsParam from the pitch loop. Returns
+   {input, output, centsParam, dispose}. */
+function soVbBuildChain(ctx, cfg, tuneCurve) {
+  const input = ctx.createGain(), output = ctx.createGain();
+  const disposers = [];
+  let head = input;
+  const link = node => { head.connect(node); head = node; return node; };
+  /* fun voice insert (before tune so chipmunk etc. still tune) */
+  if (cfg.fun && cfg.fun !== 'none') {
+    const amt = cfg.funAmt ?? 0.6;
+    if (cfg.fun === 'megaphone') {
+      const bp = ctx.createBiquadFilter(); bp.type = 'bandpass';
+      bp.frequency.value = 1400; bp.Q.value = 0.7;
+      const shaper = ctx.createWaveShaper(); shaper.curve = soDriveCurve(2 + amt * 6);
+      const g = ctx.createGain(); g.gain.value = 1.4;
+      link(bp); link(shaper); link(g);
+    } else if (cfg.fun === 'formant') {
+      const peaks = [730, 1090, 2440].map((f, i) => {
+        const p = ctx.createBiquadFilter(); p.type = 'peaking';
+        p.frequency.value = f * (0.6 + amt * 1.1); p.Q.value = 4; p.gain.value = 8 - i * 2;
+        return p;
+      });
+      peaks.forEach(p => link(p));
+      try {
+        const sh = new AudioWorkletNode(ctx, 'bf-vb-shift');
+        sh.parameters.get('cents').value = (amt - 0.5) * 600;
+        link(sh);
+      } catch (e) {}
+    } else if (cfg.fun === 'chipmunk' || cfg.fun === 'monster') {
+      try {
+        const sh = new AudioWorkletNode(ctx, 'bf-vb-shift');
+        sh.parameters.get('cents').value = (cfg.fun === 'chipmunk' ? 1 : -1) * (400 + amt * 1000);
+        link(sh);
+      } catch (e) {}
+    } else if (cfg.fun === 'vocoder') {
+      /* 8-band vocoder: voice band energies (rectify + lowpass followers)
+         gate a saw carrier chord's matching bands. Graph-only, so it
+         works live and in offline print renders. */
+      const voiceIn = head;
+      const carrier = ctx.createGain(); carrier.gain.value = 0.5;
+      const rootMidi = 48 + soKeyRoot;
+      [0, 7, 12].forEach(iv => {
+        const o = ctx.createOscillator(); o.type = 'sawtooth';
+        o.frequency.value = 440 * Math.pow(2, (rootMidi + iv - 69) / 12);
+        o.connect(carrier); o.start();
+        disposers.push(() => { try { o.stop(); } catch (e) {} });
+      });
+      const sum = ctx.createGain(); sum.gain.value = 1.6;
+      const bands = [200, 400, 700, 1100, 1600, 2300, 3300, 4800];
+      bands.forEach(f => {
+        const vbp = ctx.createBiquadFilter(); vbp.type = 'bandpass'; vbp.frequency.value = f; vbp.Q.value = 2.2;
+        const rect = ctx.createWaveShaper();
+        const curve = new Float32Array(256);
+        for (let i = 0; i < 256; i++) curve[i] = Math.abs(i / 128 - 1) * 3;
+        rect.curve = curve;
+        const lp = ctx.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 28;
+        const cbp = ctx.createBiquadFilter(); cbp.type = 'bandpass'; cbp.frequency.value = f; cbp.Q.value = 2.2;
+        const g = ctx.createGain(); g.gain.value = 0;
+        voiceIn.connect(vbp); vbp.connect(rect); rect.connect(lp); lp.connect(g.gain);
+        carrier.connect(cbp); cbp.connect(g); g.connect(sum);
+      });
+      head = sum;
+    }
+  }
+  /* auto tune */
+  let centsParam = null;
+  if (cfg.tune > 0.01) {
+    try {
+      const node = new AudioWorkletNode(ctx, 'bf-autotune');
+      node.parameters.get('amount').value = cfg.tune;
+      centsParam = node.parameters.get('cents');
+      if (tuneCurve && tuneCurve.length) {
+        centsParam.setValueAtTime(tuneCurve[0].cents, 0);
+        tuneCurve.forEach(p => centsParam.linearRampToValueAtTime(p.cents, Math.max(0.001, p.t)));
+      }
+      link(node);
+    } catch (e) { centsParam = null; }
+  }
+  /* de-esser (static presence cut scaled by amount) */
+  if (cfg.deess > 0.01) {
+    const p = ctx.createBiquadFilter(); p.type = 'peaking';
+    p.frequency.value = 6500; p.Q.value = 1.1; p.gain.value = -cfg.deess * 11;
+    link(p);
+  }
+  /* compressor */
+  if (cfg.comp > 0.01) {
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -10 - cfg.comp * 22;
+    comp.ratio.value = 2 + cfg.comp * 8;
+    comp.attack.value = 0.004; comp.release.value = 0.18; comp.knee.value = 18;
+    const makeup = ctx.createGain(); makeup.gain.value = 1 + cfg.comp * 0.5;
+    link(comp); link(makeup);
+  }
+  /* EQ */
+  const eqLow = ctx.createBiquadFilter(); eqLow.type = 'lowshelf'; eqLow.frequency.value = 160; eqLow.gain.value = cfg.eqLow || 0;
+  const eqMid = ctx.createBiquadFilter(); eqMid.type = 'peaking'; eqMid.frequency.value = 1100; eqMid.Q.value = 0.8; eqMid.gain.value = cfg.eqMid || 0;
+  const eqHigh = ctx.createBiquadFilter(); eqHigh.type = 'highshelf'; eqHigh.frequency.value = 5200; eqHigh.gain.value = cfg.eqHigh || 0;
+  link(eqLow); link(eqMid); link(eqHigh);
+  head.connect(output);
+  /* doubler: short detuned-ish delay mixed wide */
+  if (cfg.doubler > 0.01) {
+    const dly = ctx.createDelay(0.08); dly.delayTime.value = 0.017;
+    const lfo = ctx.createOscillator(); lfo.frequency.value = 0.7;
+    const lfoG = ctx.createGain(); lfoG.gain.value = 0.0012;
+    lfo.connect(lfoG); lfoG.connect(dly.delayTime); lfo.start();
+    disposers.push(() => { try { lfo.stop(); } catch (e) {} });
+    const dg = ctx.createGain(); dg.gain.value = cfg.doubler * 0.55;
+    const pan = ctx.createStereoPanner ? ctx.createStereoPanner() : null;
+    head.connect(dly); dly.connect(dg);
+    if (pan) { pan.pan.value = 0.55; dg.connect(pan); pan.connect(output); } else dg.connect(output);
+  }
+  /* sends */
+  if (cfg.reverb > 0.01) {
+    const conv = ctx.createConvolver(); conv.buffer = soImpulse(ctx, 1.9, 2.4);
+    const g = ctx.createGain(); g.gain.value = cfg.reverb * 0.7;
+    head.connect(conv); conv.connect(g); g.connect(output);
+  }
+  if (cfg.delay > 0.01) {
+    const dly = ctx.createDelay(2); dly.delayTime.value = 60 / bpm * 0.75;
+    const fb = ctx.createGain(); fb.gain.value = 0.32;
+    const g = ctx.createGain(); g.gain.value = cfg.delay * 0.5;
+    head.connect(dly); dly.connect(fb); fb.connect(dly); dly.connect(g); g.connect(output);
+  }
+  return { input, output, centsParam, dispose: () => disposers.forEach(fn => fn()) };
+}
+function soVbTuneCurve(buf) {
+  const sr = buf.sampleRate, data = buf.getChannelData(0), curve = [];
+  const step = 0.05;
+  for (let t = 0; t < buf.duration; t += step) {
+    const start = Math.floor(t * sr), len = Math.min(2048, data.length - start);
+    let cents = curve.length ? curve[curve.length - 1].cents : 0;
+    if (len >= 512) {
+      const f = soDetectPitchFast(data.subarray(start, start + len), sr);
+      if (f) cents = soTuneCorrectionCents(f);
+    }
+    curve.push({ t, cents });
+  }
+  return curve;
+}
+
+/* ---------- comp + layer rendering ---------- */
+function soVbCompBuffer(layer, ctx) {
+  const bars = patternLengthBars, barDur = soVbBarDur(), sr = ctx.sampleRate;
+  const len = Math.round(bars * barDur * sr);
+  const out = ctx.createBuffer(1, len, sr);
+  const dst = out.getChannelData(0);
+  const fade = Math.round(0.006 * sr);
+  for (let bar = 0; bar < bars; bar++) {
+    const takeId = layer.comp[bar];
+    const take = layer.takes.find(t => t.id === takeId && t.buffer);
+    if (!take) continue;
+    const src = take.buffer.getChannelData(0);
+    const start = Math.round(bar * barDur * sr), barLen = Math.round(barDur * sr);
+    for (let i = 0; i < barLen && start + i < len; i++) {
+      const ri = start + i;
+      let s = ri < src.length ? src[ri] : 0;
+      if (i < fade && bar > 0) s *= i / fade;
+      if (i > barLen - fade && bar < bars - 1) s *= (barLen - i) / fade;
+      dst[start + i] += s;
+    }
+  }
+  return out;
+}
+function soVbLayerBuffer(layer, ctx) {
+  ctx = ctx || audioCtx;
+  if (!ctx) return null;
+  soVbMaterialize();
+  if (layer.kind === 'lead' || layer.kind === 'rec') {
+    if (!layer.takes.some(t => t.buffer)) return null;
+    return soVbCompBuffer(layer, ctx);
+  }
+  if (layer._render && layer._renderSr === ctx.sampleRate) return layer._render;
+  const leadBuf = soVbLayerBuffer(soVbLead(), ctx);
+  if (!leadBuf) return null;
+  let buf = null;
+  if (layer.kind === 'gen') buf = soVbHarmonyBuffer(leadBuf, layer.steps || 2, ctx);
+  else if (layer.kind === 'double') buf = soVbDelayDetuneBuffer(leadBuf, layer.delayMs || 18, layer.detune || 6, ctx);
+  else if (layer.kind === 'choir') buf = soVbChoirBuffer(leadBuf, layer.voices || 6, ctx);
+  layer._render = buf; layer._renderSr = ctx.sampleRate;
+  return buf;
+}
+function soVbAudibleLayers() {
+  const anySolo = soVb.layers.some(l => l.solo);
+  return soVb.layers.filter(l => !l.mute && (!anySolo || l.solo));
+}
+/* Render the full vocal mix. print=true bakes each layer's chain preset;
+   print=false is dry layers at vol/pan (live chain applies on playback). */
+async function soVbRenderMix(print) {
+  await initAudio();
+  const sr = audioCtx.sampleRate, dur = soVbLoopDur();
+  const tail = print ? 1.2 : 0;
+  const ctx = new OfflineAudioContext(2, Math.ceil((dur + tail) * sr), sr);
+  try { await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([workletSources['bf-autotune']], { type: 'application/javascript' }))); } catch (e) {}
+  try { await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([workletSources['bf-vb-shift']], { type: 'application/javascript' }))); } catch (e) {}
+  let any = false;
+  for (const layer of soVbAudibleLayers()) {
+    const buf = soVbLayerBuffer(layer, audioCtx);
+    if (!buf) continue;
+    any = true;
+    const src = ctx.createBufferSource(); src.buffer = buf;
+    const g = ctx.createGain(); g.gain.value = layer.vol;
+    const pan = ctx.createStereoPanner(); pan.pan.value = layer.pan;
+    if (print) {
+      const cfg = layer.kind === 'lead' ? Object.assign({}, soVb.chain) : soVbChainCfg(layer.preset);
+      const curve = cfg.tune > 0.01 ? soVbTuneCurve(buf) : null;
+      const chain = soVbBuildChain(ctx, cfg, curve);
+      src.connect(chain.input); chain.output.connect(g);
+    } else {
+      src.connect(g);
+    }
+    g.connect(pan); pan.connect(ctx.destination);
+    src.start(0);
+  }
+  if (!any) return null;
+  return ctx.startRendering();
+}
+async function soVbRenderLayerPrint(layer) {
+  await initAudio();
+  const buf = soVbLayerBuffer(layer, audioCtx);
+  if (!buf) return null;
+  const sr = audioCtx.sampleRate;
+  const ctx = new OfflineAudioContext(2, Math.ceil((buf.duration + 1.2) * sr), sr);
+  try { await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([workletSources['bf-autotune']], { type: 'application/javascript' }))); } catch (e) {}
+  try { await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([workletSources['bf-vb-shift']], { type: 'application/javascript' }))); } catch (e) {}
+  const src = ctx.createBufferSource(); src.buffer = buf;
+  const cfg = layer.kind === 'lead' ? Object.assign({}, soVb.chain) : soVbChainCfg(layer.preset);
+  const chain = soVbBuildChain(ctx, cfg, cfg.tune > 0.01 ? soVbTuneCurve(buf) : null);
+  const g = ctx.createGain(); g.gain.value = layer.vol;
+  const pan = ctx.createStereoPanner(); pan.pan.value = layer.pan;
+  src.connect(chain.input); chain.output.connect(g); g.connect(pan); pan.connect(ctx.destination);
+  src.start(0);
+  return ctx.startRendering();
+}
+
+/* ---------- mic + monitor ---------- */
+async function soVbMicStart() {
+  if (soVbMic) return true;
+  await initAudio();
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+  } catch (e) {
+    soVbState('Mic unavailable.');
+    return false;
+  }
+  const src = audioCtx.createMediaStreamSource(stream);
+  const analyser = audioCtx.createAnalyser(); analyser.fftSize = 2048;
+  src.connect(analyser);
+  const chain = soVbBuildChain(audioCtx, Object.assign({}, soVb.chain));
+  const monitorGain = audioCtx.createGain(); monitorGain.gain.value = soVb.monitor ? 0.9 : 0;
+  src.connect(chain.input);
+  chain.output.connect(monitorGain); monitorGain.connect(masterGain);
+  const buf = new Float32Array(2048);
+  const timer = setInterval(() => {
+    analyser.getFloatTimeDomainData(buf);
+    const f = soDetectPitch(buf, audioCtx.sampleRate);
+    soVbPitchUi(f);
+    if (chain.centsParam) {
+      const cents = f ? soTuneCorrectionCents(f) : 0;
+      chain.centsParam.setTargetAtTime(cents, audioCtx.currentTime, 0.03);
+    }
+    if (soVbMic) { soVbMic.lastFreq = f || 0; }
+  }, 60);
+  soVbMic = { stream, src, analyser, chain, monitorGain, timer, lastFreq: 0 };
+  soVb.latencyMs = Math.round(((audioCtx.outputLatency || 0) + (audioCtx.baseLatency || 0)) * 1000);
+  soVbLatencyUi();
+  return true;
+}
+function soVbMicStop() {
+  if (!soVbMic) return;
+  clearInterval(soVbMic.timer);
+  soVbMic.stream.getTracks().forEach(t => t.stop());
+  try { soVbMic.src.disconnect(); soVbMic.chain.output.disconnect(); } catch (e) {}
+  soVbMic.chain.dispose();
+  soVbMic = null;
+  soVbPitchUi(null);
+}
+function soVbRebuildMonitorChain() {
+  if (!soVbMic) return;
+  const old = soVbMic.chain;
+  try { soVbMic.src.disconnect(old.input); old.output.disconnect(); } catch (e) {}
+  old.dispose();
+  const chain = soVbBuildChain(audioCtx, Object.assign({}, soVb.chain));
+  soVbMic.src.connect(chain.input);
+  chain.output.connect(soVbMic.monitorGain);
+  soVbMic.chain = chain;
+}
+function soVbState(msg) { const el = $('#soVbState'); if (el) el.textContent = msg || ''; }
+function soVbLatencyUi() {
+  const el = $('#soVbLatency');
+  if (el) el.textContent = 'Latency ~' + soVb.latencyMs + ' ms';
+}
+function soVbPitchUi(freq) {
+  const noteEl = $('#soVbPitchNote'), barEl = $('#soVbPitchBar');
+  if (!noteEl) return;
+  if (!freq) { noteEl.textContent = '–'; if (barEl) barEl.style.left = '50%'; return; }
+  const midi = 69 + 12 * Math.log2(freq / 440);
+  const near = Math.round(midi), cents = Math.round((midi - near) * 100);
+  const inKey = soScalePcs().includes(((near % 12) + 12) % 12);
+  noteEl.textContent = soPlayNoteName(near) + ' ' + (cents >= 0 ? '+' : '') + cents + '¢' + (inKey ? '' : ' · out');
+  noteEl.className = 'text-sm mono ' + (inKey ? 'text-emerald-300' : 'text-amber-300');
+  if (barEl) barEl.style.left = soClamp(50 + cents / 2, 2, 98) + '%';
+}
+
+/* ---------- recording: count-in, loop passes, punch, latency ---------- */
+function soVbNextLoopStart() {
+  const totalSteps = patternLengthBars * 16;
+  const stepDur = 60 / bpm / 4;
+  if (!isPlaying) return audioCtx.currentTime + 0.08;
+  const remaining = (totalSteps - currentStep) % totalSteps;
+  let t = nextNoteTime + remaining * stepDur;
+  if (t < audioCtx.currentTime + 0.03) t += totalSteps * stepDur;
+  return t;
+}
+function soVbClicks(startTime, beats) {
+  const beatDur = 60 / bpm;
+  for (let i = 0; i < beats; i++) {
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.frequency.value = i === 0 ? 1560 : 1040;
+    const t = startTime + i * beatDur;
+    g.gain.setValueAtTime(0.22, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.07);
+    o.connect(g); g.connect(masterGain);
+    o.start(t); o.stop(t + 0.09);
+  }
+}
+function soVbGuideSchedule(startTime) {
+  if (!soVb.guide) return;
+  const stepDur = 60 / bpm / 4;
+  pianoPattern.filter(p => p.track === currentPianoTrack).forEach(p => {
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = 'sine';
+    o.frequency.value = 440 * Math.pow(2, (60 + p.note + 12 - 69) / 12);
+    const t = startTime + p.step * stepDur;
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.12, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.001, t + Math.max(0.12, (p.len || 1) * stepDur));
+    o.connect(g); g.connect(masterGain);
+    o.start(t); o.stop(t + Math.max(0.15, (p.len || 1) * stepDur) + 0.05);
+  });
+}
+/* Slice one loop pass out of the raw capture. shiftSamples moves the
+   window later in the raw stream, pulling sung onsets earlier onto the
+   grid by the measured latency (+ manual nudge). */
+function soVbSlicePass(raw, pass, loopSamples, shiftSamples) {
+  const out = new Float32Array(loopSamples);
+  const start = pass * loopSamples + shiftSamples;
+  for (let i = 0; i < loopSamples; i++) {
+    const ri = start + i;
+    out[i] = (ri >= 0 && ri < raw.length) ? raw[ri] : 0;
+  }
+  return out;
+}
+async function soVbRecordToggle() {
+  if (soVbRec) { soVbRecordStop(); return; }
+  if (!await soVbMicStart()) return;
+  if (!isPlaying) { const pb = $('#playBtn'); if (pb) pb.click(); }
+  let captureNode;
+  try {
+    captureNode = new AudioWorkletNode(audioCtx, 'bf-vb-capture');
+  } catch (e) { soVbState('Recording unavailable in this browser.'); return; }
+  const chunks = [];
+  let total = 0;
+  captureNode.port.onmessage = e => { chunks.push(e.data); total += e.data.length; };
+  soVbMic.src.connect(captureNode);
+  const loopDur = soVbLoopDur(), barDur = soVbBarDur();
+  let recStart = soVbNextLoopStart();
+  if (soVb.countIn) {
+    soVbClicks(recStart, 4);
+    recStart += barDur;
+    /* count-in bar may cross a loop boundary; capture still starts on
+       the next loop start after the count-in bar */
+    const totalSteps = patternLengthBars * 16, stepDur = 60 / bpm / 4;
+    while (recStart < soVbNextLoopStart() - 0.001) recStart += totalSteps * stepDur;
+    recStart = Math.max(recStart, soVbNextLoopStart());
+  }
+  soVbGuideSchedule(recStart);
+  const layer = soVbLayer(soVb.recLayerId) || soVbLead();
+  soVbRec = { captureNode, chunks, total: () => total, recStart, loopDur, pass: 0, layerId: layer.id,
+    bpm, bars: patternLengthBars, startedAt: audioCtx.currentTime };
+  soVb.recording = true;
+  soVbState(soVb.countIn ? 'Count-in…' : 'Recording…');
+  soVbRecordUi();
+  soVbRec.timer = setInterval(() => soVbRecTick(), 60);
+}
+function soVbRecTick() {
+  if (!soVbRec) return;
+  const now = audioCtx.currentTime;
+  const { recStart, loopDur } = soVbRec;
+  if (now < recStart) { soVbState('Count-in…'); return; }
+  const passFloat = (now - recStart) / loopDur;
+  const pass = Math.floor(passFloat);
+  soVbState('Recording ' + (soVbLayer(soVbRec.layerId) || {}).name + ' · take ' + (pass + 1) +
+    ' · bar ' + (Math.floor((passFloat % 1) * soVbRec.bars) + 1) + '/' + soVbRec.bars);
+  while (soVbRec.pass < pass) {
+    soVbFinishPass(soVbRec.pass);
+    soVbRec.pass++;
+    if (!soVb.loopRec) { soVbRecordStop(); return; }
+    soVbGuideSchedule(recStart + soVbRec.pass * loopDur);
+  }
+}
+function soVbRawCapture() {
+  const total = soVbRec.total();
+  const raw = new Float32Array(total);
+  let o = 0;
+  soVbRec.chunks.forEach(c => { raw.set(c.subarray(0, Math.min(c.length, total - o)), o); o += c.length; });
+  return raw;
+}
+function soVbFinishPass(pass) {
+  const sr = audioCtx.sampleRate;
+  const loopSamples = Math.round(soVbRec.loopDur * sr);
+  /* samples captured before recStart (count-in / arming) are skipped */
+  const preSamples = Math.round(Math.max(0, soVbRec.recStart - soVbRec.startedAt) * sr);
+  const shift = Math.round((soVb.latencyMs + soVb.nudgeMs) / 1000 * sr);
+  const raw = soVbRawCapture();
+  const data = soVbSlicePass(raw.subarray(Math.min(preSamples, raw.length)), pass, loopSamples, shift);
+  if (soVb.punchOn) {
+    const barSamples = Math.round(soVbBarDur() * sr);
+    const inS = soClamp(soVb.punchIn, 0, soVbRec.bars) * barSamples;
+    const outS = soClamp(Math.max(soVb.punchOut, soVb.punchIn + 1), 1, soVbRec.bars) * barSamples;
+    for (let i = 0; i < data.length; i++) if (i < inS || i >= outS) data[i] = 0;
+  }
+  const buffer = audioCtx.createBuffer(1, loopSamples, sr);
+  buffer.copyToChannel(data, 0);
+  const layer = soVbLayer(soVbRec.layerId) || soVbLead();
+  const n = layer.takes.length + 1;
+  const take = { id: 'vb' + soUid(), name: 'Take ' + n, buffer, bpm: soVbRec.bpm,
+    bars: soVbRec.bars, created: Date.now() };
+  layer.takes.push(take);
+  /* first take auto-comps every bar; later takes leave comp alone */
+  if (layer.takes.length === 1) {
+    for (let bar = 0; bar < patternLengthBars; bar++) layer.comp[bar] = take.id;
+  }
+  soVbStoreTake(take, layer.id);
+  soVbInvalidate(); soVbPersist(); soVbRenderLayers();
+  toast(layer.name + ' take ' + n + ' saved');
+}
+function soVbRecordStop() {
+  if (!soVbRec) return;
+  clearInterval(soVbRec.timer);
+  try { soVbMic.src.disconnect(soVbRec.captureNode); } catch (e) {}
+  soVbRec = null;
+  soVb.recording = false;
+  soVbState('');
+  soVbRecordUi();
+}
+function soVbRecordUi() {
+  const btn = $('#soVbRecBtn');
+  if (!btn) return;
+  btn.innerHTML = soVb.recording
+    ? '<span class="w-2.5 h-2.5 rounded-sm bg-white"></span> Stop'
+    : '<span class="w-2.5 h-2.5 rounded-full bg-red-500"></span> Record';
+  btn.classList.toggle('bg-red-600', soVb.recording);
+  btn.classList.toggle('text-white', soVb.recording);
+}
+
+/* ---------- keeper playback synced to transport ---------- */
+async function soVbKeeperToggle() {
+  if (soVbKeeper) { soVbKeeperStop(); return; }
+  await initAudio();
+  const buf = await soVbRenderMix(soVb.print);
+  if (!buf) { toast('No vocal takes yet'); return; }
+  if (!isPlaying) { const pb = $('#playBtn'); if (pb) pb.click(); }
+  const src = audioCtx.createBufferSource();
+  src.buffer = buf; src.loop = true;
+  src.loopEnd = soVbLoopDur();
+  let dest = masterGain;
+  let chain = null;
+  if (!soVb.print) {
+    chain = soVbBuildChain(audioCtx, Object.assign({}, soVb.chain));
+    chain.output.connect(masterGain);
+    dest = chain.input;
+  }
+  src.connect(dest);
+  const startTime = soVbNextLoopStart();
+  src.start(startTime);
+  soVbKeeper = { src, chain, startTime, buffer: buf };
+  soVb.keeperOn = true;
+  soVbKeeperUi();
+  soVbKeeper.watch = setInterval(() => {
+    if (!isPlaying) soVbKeeperStop();
+  }, 200);
+}
+function soVbKeeperStop() {
+  if (!soVbKeeper) return;
+  clearInterval(soVbKeeper.watch);
+  try { soVbKeeper.src.stop(); soVbKeeper.src.disconnect(); } catch (e) {}
+  if (soVbKeeper.chain) { try { soVbKeeper.chain.output.disconnect(); } catch (e) {} soVbKeeper.chain.dispose(); }
+  soVbKeeper = null;
+  soVb.keeperOn = false;
+  soVbKeeperUi();
+}
+function soVbKeeperUi() {
+  const btn = $('#soVbKeeperBtn');
+  if (btn) {
+    btn.textContent = soVb.keeperOn ? 'Stop vocal' : 'Play vocal';
+    btn.setAttribute('aria-pressed', String(soVb.keeperOn));
+  }
+}
+function soVbLoopPos() {
+  if (!audioCtx) return 0;
+  if (soVbKeeper) {
+    const p = (audioCtx.currentTime - soVbKeeper.startTime) / soVbLoopDur();
+    return ((p % 1) + 1) % 1;
+  }
+  if (isPlaying) {
+    const totalSteps = patternLengthBars * 16, stepDur = 60 / bpm / 4;
+    const pos = (currentStep - Math.max(0, nextNoteTime - audioCtx.currentTime) / stepDur) / totalSteps;
+    return ((pos % 1) + 1) % 1;
+  }
+  return 0;
+}
+
+/* ---------- export ---------- */
+function soVbDownload(blob, name) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+}
+function soVbToSamples(buf, name) {
+  const s = { id: 'so' + (++soSeq), name, dur: buf.duration, kind: null, target: null,
+    offset: 0, length: buf.duration, gain: 1, rootNote: 0, buffer: buf };
+  soSamples.push(s);
+  renderSampleList();
+  return s;
+}
+async function soVbExportMix(toSamples) {
+  const buf = await soVbRenderMix(true);
+  if (!buf) { toast('No vocal takes yet'); return null; }
+  const name = 'Vocal mix';
+  if (toSamples) { soVbToSamples(buf, name); toast('Vocal mix in Samples'); }
+  else soVbDownload(soVbWavBlob(buf), 'vocal-mix.wav');
+  return buf;
+}
+async function soVbExportLayers() {
+  let n = 0;
+  for (const layer of soVbAudibleLayers()) {
+    const buf = await soVbRenderLayerPrint(layer);
+    if (!buf) continue;
+    soVbToSamples(buf, 'Vocal ' + layer.name);
+    n++;
+  }
+  toast(n ? n + ' layer' + (n > 1 ? 's' : '') + ' in Samples' : 'No vocal takes yet');
+  return n;
+}
+
+/* ---------- UI ---------- */
+const SO_VB_BTN = 'h-8 px-3 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-xs font-medium';
+const SO_VB_SEL = 'h-8 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs max-w-full';
+function soVbToggleHtml(id, label, on) {
+  return '<button id="' + id + '" aria-pressed="' + on + '" class="h-8 px-2.5 rounded-lg border text-xs font-medium ' +
+    (on ? 'bg-emerald-600 border-emerald-500 text-white' : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-300') + '">' + label + '</button>';
+}
+function soVbPaintToggle(btn, on) {
+  if (!btn) return;
+  btn.setAttribute('aria-pressed', String(on));
+  btn.className = 'h-8 px-2.5 rounded-lg border text-xs font-medium ' +
+    (on ? 'bg-emerald-600 border-emerald-500 text-white' : 'bg-zinc-900 hover:bg-zinc-800 border-zinc-800 text-zinc-300');
+}
+function soVbSlider(id, label, min, max, val) {
+  return '<label class="flex items-center gap-1.5 text-[11px] text-zinc-400 min-w-[130px] flex-1">' +
+    '<span class="w-14 shrink-0">' + label + '</span>' +
+    '<input id="' + id + '" type="range" min="' + min + '" max="' + max + '" value="' + val + '" class="knob flex-1 min-w-0"></label>';
+}
+function soBuildVocalBooth() {
+  if ($('#tab-vocal')) return;
+  const jamBtn = document.querySelector('[data-tab="jam"]');
+  const btn = document.createElement('button');
+  btn.dataset.tab = 'vocal';
+  btn.className = 'tab-btn px-3 h-7 rounded-lg text-[13px] font-medium text-zinc-400 hover:text-zinc-200';
+  btn.textContent = 'Vocal';
+  if (jamBtn) jamBtn.parentNode.insertBefore(btn, jamBtn);
+  const section = document.createElement('section');
+  section.id = 'tab-vocal';
+  section.className = 'tab-panel absolute inset-0 overflow-auto hidden';
+  const c = soVb.chain;
+  section.innerHTML =
+    '<div class="p-3 sm:p-4 max-w-[1100px] mx-auto space-y-3">' +
+    /* record card */
+    '<div class="p-3 sm:p-4 rounded-2xl bg-zinc-950/70 border border-zinc-900">' +
+      '<div class="flex items-center gap-2 flex-wrap">' +
+        '<h3 class="font-semibold">Vocal Booth</h3>' +
+        '<span id="soVbPitchNote" class="text-sm mono text-zinc-500">–</span>' +
+        '<div class="relative h-1.5 w-24 rounded bg-zinc-800 overflow-hidden"><div id="soVbPitchBar" class="absolute top-0 w-1.5 h-full bg-emerald-400 rounded" style="left:50%"></div></div>' +
+        '<div class="flex-1"></div>' +
+        '<span id="soVbLatency" class="text-[11px] text-zinc-500"></span>' +
+      '</div>' +
+      '<div class="flex items-center gap-2 flex-wrap mt-2.5">' +
+        '<button id="soVbRecBtn" class="h-9 px-4 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-800 text-sm font-medium flex items-center gap-2"></button>' +
+        '<select id="soVbRecLayer" class="' + SO_VB_SEL + '" title="Record into layer"></select>' +
+        soVbToggleHtml('soVbCountIn', 'Count-in', soVb.countIn) +
+        soVbToggleHtml('soVbLoopRec', 'Loop takes', soVb.loopRec) +
+        soVbToggleHtml('soVbMonitor', 'Monitor', soVb.monitor) +
+        soVbToggleHtml('soVbGuide', 'Guide', soVb.guide) +
+        '<span id="soVbState" class="text-xs text-zinc-400"></span>' +
+      '</div>' +
+      '<div class="flex items-center gap-2 flex-wrap mt-2">' +
+        soVbToggleHtml('soVbPunch', 'Punch', soVb.punchOn) +
+        '<label class="flex items-center gap-1 text-[11px] text-zinc-400">In bar <input id="soVbPunchIn" type="number" min="1" max="8" value="' + (soVb.punchIn + 1) + '" class="w-12 h-7 px-1 rounded bg-zinc-900 border border-zinc-800 text-xs"></label>' +
+        '<label class="flex items-center gap-1 text-[11px] text-zinc-400">Out bar <input id="soVbPunchOut" type="number" min="1" max="8" value="' + soVb.punchOut + '" class="w-12 h-7 px-1 rounded bg-zinc-900 border border-zinc-800 text-xs"></label>' +
+        '<label class="flex items-center gap-1.5 text-[11px] text-zinc-400 flex-1 min-w-[150px]"><span class="shrink-0">Nudge ms</span>' +
+          '<input id="soVbNudge" type="range" min="-120" max="120" value="' + soVb.nudgeMs + '" class="knob flex-1 min-w-0">' +
+          '<span id="soVbNudgeVal" class="w-10 text-zinc-300">' + soVb.nudgeMs + '</span></label>' +
+      '</div>' +
+    '</div>' +
+    /* layers card */
+    '<div class="p-3 sm:p-4 rounded-2xl bg-zinc-950/70 border border-zinc-900">' +
+      '<div class="flex items-center gap-2 flex-wrap">' +
+        '<h3 class="font-semibold">Layers</h3><div class="flex-1"></div>' +
+        '<select id="soVbAddKind" class="' + SO_VB_SEL + '">' +
+          '<option value="gen">Harmony</option><option value="rec">Recorded</option>' +
+          '<option value="double">Double</option><option value="choir">Choir</option></select>' +
+        '<button id="soVbAddLayer" class="' + SO_VB_BTN + '">Add layer</button>' +
+      '</div>' +
+      '<div id="soVbLayers" class="mt-2.5 space-y-2"></div>' +
+      '<div class="flex items-center gap-2 flex-wrap mt-3">' +
+        '<button id="soVbKeeperBtn" aria-pressed="false" class="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium">Play vocal</button>' +
+        soVbToggleHtml('soVbPrint', 'Print chain', soVb.print) +
+        '<button id="soVbExportBtn" class="' + SO_VB_BTN + '">Export mix</button>' +
+        '<button id="soVbExportSamplesBtn" class="' + SO_VB_BTN + '">Mix to Samples</button>' +
+        '<button id="soVbExportLayersBtn" class="' + SO_VB_BTN + '">Layers to Samples</button>' +
+      '</div>' +
+    '</div>' +
+    /* chain card */
+    '<div class="p-3 sm:p-4 rounded-2xl bg-zinc-950/70 border border-zinc-900">' +
+      '<div class="flex items-center gap-2 flex-wrap">' +
+        '<h3 class="font-semibold">Chain</h3>' +
+        '<select id="soVbPreset" class="' + SO_VB_SEL + '">' +
+          Object.entries(SO_VB_PRESETS).map(([id, p]) =>
+            '<option value="' + id + '"' + (c.preset === id ? ' selected' : '') + '>' + p.name + '</option>').join('') +
+        '</select>' +
+        '<select id="soVbFun" class="' + SO_VB_SEL + '">' +
+          [['none', 'Voice: Normal'], ['vocoder', 'Vocoder'], ['formant', 'Formant'], ['chipmunk', 'Chipmunk'], ['monster', 'Monster'], ['megaphone', 'Megaphone']]
+            .map(([id, name]) => '<option value="' + id + '"' + (c.fun === id ? ' selected' : '') + '>' + name + '</option>').join('') +
+        '</select>' +
+      '</div>' +
+      '<div class="flex flex-wrap gap-x-4 gap-y-2 mt-2.5">' +
+        soVbSlider('soVbTune', 'Auto tune', 0, 100, Math.round(c.tune * 100)) +
+        soVbSlider('soVbDeess', 'De-ess', 0, 100, Math.round(c.deess * 100)) +
+        soVbSlider('soVbComp', 'Comp', 0, 100, Math.round(c.comp * 100)) +
+        soVbSlider('soVbEqLow', 'EQ low', -12, 12, c.eqLow) +
+        soVbSlider('soVbEqMid', 'EQ mid', -12, 12, c.eqMid) +
+        soVbSlider('soVbEqHigh', 'EQ high', -12, 12, c.eqHigh) +
+        soVbSlider('soVbDoubler', 'Doubler', 0, 100, Math.round(c.doubler * 100)) +
+        soVbSlider('soVbReverb', 'Reverb', 0, 100, Math.round(c.reverb * 100)) +
+        soVbSlider('soVbDelay', 'Delay', 0, 100, Math.round(c.delay * 100)) +
+        soVbSlider('soVbFunAmt', 'Voice amt', 0, 100, Math.round(c.funAmt * 100)) +
+      '</div>' +
+    '</div>' +
+    /* lyrics card */
+    '<div class="p-3 sm:p-4 rounded-2xl bg-zinc-950/70 border border-zinc-900">' +
+      '<div class="flex items-center gap-2 flex-wrap">' +
+        '<h3 class="font-semibold">Lyrics</h3><div class="flex-1"></div>' +
+        '<button id="soVbLyricTap" class="' + SO_VB_BTN + '">Tap line</button>' +
+        '<button id="soVbLyricClear" class="' + SO_VB_BTN + '">Clear timing</button>' +
+      '</div>' +
+      '<textarea id="soVbLyrics" rows="4" class="w-full mt-2.5 p-2.5 rounded-xl bg-zinc-900 border border-zinc-800 text-sm outline-none" placeholder="One line per bar"></textarea>' +
+      '<div id="soVbLyricLines" class="mt-2 space-y-1"></div>' +
+    '</div>' +
+    '</div>';
+  (document.querySelector('main') || document.body).appendChild(section);
+  soVbRecordUi(); soVbKeeperUi(); soVbLatencyUi();
+  $('#soVbLyrics').value = soVb.lyrics || '';
+  /* wiring */
+  $('#soVbRecBtn').onclick = soVbRecordToggle;
+  $('#soVbKeeperBtn').onclick = soVbKeeperToggle;
+  const tog = (id, key, after) => {
+    $(id).onclick = () => { soVb[key] = !soVb[key]; soVbPaintToggle($(id), soVb[key]); soVbPersist(); if (after) after(); };
+  };
+  tog('#soVbCountIn', 'countIn'); tog('#soVbLoopRec', 'loopRec'); tog('#soVbGuide', 'guide');
+  tog('#soVbPunch', 'punchOn'); tog('#soVbPrint', 'print');
+  $('#soVbMonitor').onclick = async () => {
+    soVb.monitor = !soVb.monitor;
+    soVbPaintToggle($('#soVbMonitor'), soVb.monitor);
+    soVbPersist();
+    if (soVb.monitor && !soVbMic) await soVbMicStart();
+    if (soVbMic) soVbMic.monitorGain.gain.setTargetAtTime(soVb.monitor ? 0.9 : 0, audioCtx.currentTime, 0.03);
+  };
+  $('#soVbPunchIn').onchange = e => { soVb.punchIn = soClamp(+e.target.value - 1, 0, 7); soVbPersist(); };
+  $('#soVbPunchOut').onchange = e => { soVb.punchOut = soClamp(+e.target.value, 1, 8); soVbPersist(); };
+  $('#soVbNudge').oninput = e => {
+    soVb.nudgeMs = +e.target.value;
+    $('#soVbNudgeVal').textContent = soVb.nudgeMs;
+    soVbPersist();
+  };
+  $('#soVbRecLayer').onchange = e => { soVb.recLayerId = e.target.value; soVbPersist(); };
+  $('#soVbAddLayer').onclick = () => soVbAddLayer($('#soVbAddKind').value);
+  $('#soVbExportBtn').onclick = () => soVbExportMix(false);
+  $('#soVbExportSamplesBtn').onclick = () => soVbExportMix(true);
+  $('#soVbExportLayersBtn').onclick = () => soVbExportLayers();
+  $('#soVbPreset').onchange = e => soVbApplyPreset(e.target.value);
+  $('#soVbFun').onchange = e => { soVb.chain.fun = e.target.value; soVbChainChanged(); };
+  const chainSlider = (id, key, scale) => {
+    $(id).oninput = e => { soVb.chain[key] = +e.target.value / scale; soVbChainChanged(); };
+  };
+  chainSlider('#soVbTune', 'tune', 100); chainSlider('#soVbDeess', 'deess', 100);
+  chainSlider('#soVbComp', 'comp', 100); chainSlider('#soVbEqLow', 'eqLow', 1);
+  chainSlider('#soVbEqMid', 'eqMid', 1); chainSlider('#soVbEqHigh', 'eqHigh', 1);
+  chainSlider('#soVbDoubler', 'doubler', 100); chainSlider('#soVbReverb', 'reverb', 100);
+  chainSlider('#soVbDelay', 'delay', 100); chainSlider('#soVbFunAmt', 'funAmt', 100);
+  $('#soVbLyrics').oninput = e => { soVb.lyrics = e.target.value; soVbPersist(); soVbRenderLyrics(); };
+  $('#soVbLyricTap').onclick = () => {
+    const lines = soVbLyricLines();
+    if (!lines.length) return;
+    if (soVb.lyricTapNext >= lines.length) soVb.lyricTapNext = 0;
+    soVb.lyricTimes[soVb.lyricTapNext] = soVbLoopPos();
+    soVb.lyricTapNext++;
+    soVbPersist(); soVbRenderLyrics();
+  };
+  $('#soVbLyricClear').onclick = () => { soVb.lyricTimes = []; soVb.lyricTapNext = 0; soVbPersist(); soVbRenderLyrics(); };
+  btn.onclick = () => {
+    $$('.tab-btn').forEach(x => x.classList.remove('active', 'bg-zinc-800', 'text-white'));
+    btn.classList.add('active', 'bg-zinc-800', 'text-white');
+    $$('.tab-panel').forEach(p => p.classList.add('hidden'));
+    section.classList.remove('hidden');
+    soActiveTab = 'vocal';
+    soVbMaterialize(); soVbRenderLayers(); soVbRenderLyrics();
+    soRefreshToolbar();
+  };
+  soVbRenderLayers(); soVbRenderLyrics();
+  soVbLoadTakes();
+  setInterval(() => { if (soActiveTab === 'vocal') soVbLyricHighlight(); }, 120);
+}
+function soVbChainChanged() {
+  soVbPersist();
+  soVbRebuildMonitorChain();
+  if (soVbKeeper && !soVb.print) { /* next Play vocal picks it up */ }
+}
+function soVbApplyPreset(id) {
+  const fun = soVb.chain.fun, funAmt = soVb.chain.funAmt;
+  soVb.chain = Object.assign({ preset: id, fun, funAmt }, SO_VB_PRESETS[id]);
+  const c = soVb.chain;
+  const set = (sel, v) => { const el = $(sel); if (el) el.value = v; };
+  set('#soVbTune', Math.round(c.tune * 100)); set('#soVbDeess', Math.round(c.deess * 100));
+  set('#soVbComp', Math.round(c.comp * 100)); set('#soVbEqLow', c.eqLow);
+  set('#soVbEqMid', c.eqMid); set('#soVbEqHigh', c.eqHigh);
+  set('#soVbDoubler', Math.round(c.doubler * 100)); set('#soVbReverb', Math.round(c.reverb * 100));
+  set('#soVbDelay', Math.round(c.delay * 100));
+  soVbChainChanged();
+}
+function soVbAddLayer(kind) {
+  const counts = { gen: 'Harmony', rec: 'Harmony rec', double: 'Double', choir: 'Choir' };
+  const n = soVb.layers.filter(l => l.kind === kind).length + 1;
+  const layer = {
+    id: 'vb' + soUid(), name: (counts[kind] || 'Layer') + (n > 1 ? ' ' + n : ''), kind,
+    steps: kind === 'gen' ? (n % 2 ? 2 : -2) : 0,
+    detune: kind === 'double' ? (n % 2 ? 7 : -7) : 0,
+    delayMs: kind === 'double' ? 18 : 0,
+    voices: 6, mute: false, solo: false,
+    vol: kind === 'double' ? 0.45 : 0.6,
+    pan: kind === 'double' ? (n % 2 ? -0.6 : 0.6) : 0,
+    preset: 'pop', takes: [], comp: {}, collapsed: false,
+  };
+  soVb.layers.push(layer);
+  if (kind === 'rec') soVb.recLayerId = layer.id;
+  soVbInvalidate(); soVbPersist(); soVbRenderLayers();
+  return layer;
+}
+function soVbRemoveLayer(id) {
+  const layer = soVbLayer(id);
+  if (!layer || layer.kind === 'lead') return;
+  layer.takes.forEach(t => soVbDeleteStoredTake(t.id));
+  soVb.layers = soVb.layers.filter(l => l.id !== id);
+  if (soVb.recLayerId === id) soVb.recLayerId = 'lead';
+  soVbInvalidate(); soVbPersist(); soVbRenderLayers();
+}
+
+function soVbDrawWave(canvas, buf, compBars, bars) {
+  const ctx2d = canvas.getContext('2d');
+  const w = canvas.width, h = canvas.height;
+  ctx2d.clearRect(0, 0, w, h);
+  ctx2d.fillStyle = '#18181b'; ctx2d.fillRect(0, 0, w, h);
+  if (!buf) return;
+  const peaks = soVbPeaks(buf, w);
+  for (let x = 0; x < w; x++) {
+    const bar = Math.floor(x / w * bars);
+    ctx2d.fillStyle = compBars && compBars.includes(bar) ? '#34d399' : '#52525b';
+    const ph = Math.max(1, peaks[x] * (h - 4));
+    ctx2d.fillRect(x, (h - ph) / 2, 1, ph);
+  }
+  ctx2d.fillStyle = '#3f3f46';
+  for (let bar = 1; bar < bars; bar++) ctx2d.fillRect(Math.floor(bar / bars * w), 0, 1, h);
+}
+function soVbRenderLayers() {
+  const wrap = $('#soVbLayers');
+  if (!wrap) return;
+  const recSel = $('#soVbRecLayer');
+  if (recSel) {
+    recSel.innerHTML = soVb.layers.filter(l => l.kind === 'lead' || l.kind === 'rec')
+      .map(l => '<option value="' + l.id + '"' + (soVb.recLayerId === l.id ? ' selected' : '') + '>' + soEsc(l.name) + '</option>').join('');
+  }
+  wrap.innerHTML = '';
+  soVb.layers.forEach(layer => {
+    const card = document.createElement('div');
+    card.className = 'rounded-xl border border-zinc-800 bg-zinc-900/50 p-2.5';
+    card.dataset.layer = layer.id;
+    const isRec = layer.kind === 'lead' || layer.kind === 'rec';
+    let extra = '';
+    if (layer.kind === 'gen') {
+      extra = '<select data-vb-steps class="' + SO_VB_SEL + '">' +
+        [[4, '+5th'], [2, '+3rd'], [-2, '−3rd'], [-4, '−5th'], [7, '+oct'], [-7, '−oct']]
+          .map(([v, name]) => '<option value="' + v + '"' + (layer.steps === v ? ' selected' : '') + '>' + name + '</option>').join('') + '</select>';
+    } else if (layer.kind === 'double') {
+      extra = '<label class="flex items-center gap-1 text-[11px] text-zinc-400">Detune <input data-vb-detune type="range" min="-25" max="25" value="' + layer.detune + '" class="knob w-20"></label>' +
+        '<label class="flex items-center gap-1 text-[11px] text-zinc-400">Delay <input data-vb-delay type="range" min="0" max="60" value="' + layer.delayMs + '" class="knob w-20"></label>';
+    } else if (layer.kind === 'choir') {
+      extra = '<label class="flex items-center gap-1 text-[11px] text-zinc-400">Voices <input data-vb-voices type="range" min="2" max="12" value="' + layer.voices + '" class="knob w-20">' +
+        '<span data-vb-voices-val class="w-5 text-zinc-300">' + layer.voices + '</span></label>';
+    }
+    card.innerHTML =
+      '<div class="flex items-center gap-2 flex-wrap">' +
+        '<button data-vb-collapse class="h-7 w-7 rounded-lg bg-zinc-900 border border-zinc-800 text-xs" aria-label="Collapse">' + (layer.collapsed ? '+' : '−') + '</button>' +
+        '<span class="font-medium text-sm">' + soEsc(layer.name) + '</span>' +
+        '<span class="text-[10px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-400 uppercase tracking-wide">' + SO_VB_LAYER_KINDS[layer.kind] + '</span>' +
+        extra +
+        '<div class="flex-1"></div>' +
+        '<button data-vb-mute aria-pressed="' + layer.mute + '" class="h-7 w-8 rounded-lg border text-xs font-bold ' +
+          (layer.mute ? 'bg-amber-600 border-amber-500 text-white' : 'bg-zinc-900 border-zinc-800 text-zinc-400') + '">M</button>' +
+        '<button data-vb-solo aria-pressed="' + layer.solo + '" class="h-7 w-8 rounded-lg border text-xs font-bold ' +
+          (layer.solo ? 'bg-emerald-600 border-emerald-500 text-white' : 'bg-zinc-900 border-zinc-800 text-zinc-400') + '">S</button>' +
+        (layer.kind !== 'lead' ? '<button data-vb-remove class="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-zinc-400">Remove</button>' : '') +
+      '</div>' +
+      '<div data-vb-body class="' + (layer.collapsed ? 'hidden' : '') + '">' +
+        '<div class="flex items-center gap-3 flex-wrap mt-2">' +
+          '<label class="flex items-center gap-1.5 text-[11px] text-zinc-400 flex-1 min-w-[120px]"><span class="w-8">Vol</span>' +
+            '<input data-vb-vol type="range" min="0" max="120" value="' + Math.round(layer.vol * 100) + '" class="knob flex-1 min-w-0"></label>' +
+          '<label class="flex items-center gap-1.5 text-[11px] text-zinc-400 flex-1 min-w-[120px]"><span class="w-8">Pan</span>' +
+            '<input data-vb-pan type="range" min="-100" max="100" value="' + Math.round(layer.pan * 100) + '" class="knob flex-1 min-w-0"></label>' +
+          '<select data-vb-preset class="' + SO_VB_SEL + '">' +
+            Object.entries(SO_VB_PRESETS).map(([id, p]) =>
+              '<option value="' + id + '"' + (layer.preset === id ? ' selected' : '') + '>' + p.name + '</option>').join('') +
+          '</select>' +
+        '</div>' +
+        (isRec ? '<div data-vb-takes class="mt-2 space-y-1.5"></div>' : '') +
+      '</div>';
+    wrap.appendChild(card);
+    const q = sel => card.querySelector(sel);
+    q('[data-vb-collapse]').onclick = () => { layer.collapsed = !layer.collapsed; soVbPersist(); soVbRenderLayers(); };
+    q('[data-vb-mute]').onclick = () => { layer.mute = !layer.mute; soVbPersist(); soVbRenderLayers(); };
+    q('[data-vb-solo]').onclick = () => { layer.solo = !layer.solo; soVbPersist(); soVbRenderLayers(); };
+    const rm = q('[data-vb-remove]');
+    if (rm) rm.onclick = () => soVbRemoveLayer(layer.id);
+    q('[data-vb-vol]').oninput = e => { layer.vol = +e.target.value / 100; soVbPersist(); };
+    q('[data-vb-pan]').oninput = e => { layer.pan = +e.target.value / 100; soVbPersist(); };
+    q('[data-vb-preset]').onchange = e => { layer.preset = e.target.value; soVbPersist(); };
+    const steps = q('[data-vb-steps]');
+    if (steps) steps.onchange = e => { layer.steps = +e.target.value; layer._render = null; soVbInvalidate(); soVbPersist(); };
+    const det = q('[data-vb-detune]');
+    if (det) det.oninput = e => { layer.detune = +e.target.value; layer._render = null; soVbInvalidate(); soVbPersist(); };
+    const dly = q('[data-vb-delay]');
+    if (dly) dly.oninput = e => { layer.delayMs = +e.target.value; layer._render = null; soVbInvalidate(); soVbPersist(); };
+    const voi = q('[data-vb-voices]');
+    if (voi) voi.oninput = e => {
+      layer.voices = +e.target.value;
+      q('[data-vb-voices-val]').textContent = layer.voices;
+      layer._render = null; soVbInvalidate(); soVbPersist();
+    };
+    if (isRec) soVbRenderTakes(layer, q('[data-vb-takes]'));
+  });
+}
+function soVbRenderTakes(layer, wrap) {
+  if (!wrap) return;
+  wrap.innerHTML = '';
+  if (!layer.takes.length) {
+    wrap.innerHTML = '<div class="text-[11px] text-zinc-600">No takes yet. Record into this layer.</div>';
+    return;
+  }
+  const bars = patternLengthBars;
+  layer.takes.forEach(take => {
+    const row = document.createElement('div');
+    row.className = 'flex items-center gap-2';
+    const compBars = [];
+    for (let bar = 0; bar < bars; bar++) if (layer.comp[bar] === take.id) compBars.push(bar);
+    row.innerHTML =
+      '<span class="text-xs font-medium w-14 shrink-0 truncate">' + soEsc(take.name) + '</span>' +
+      '<canvas width="480" height="36" class="flex-1 min-w-0 h-9 rounded cursor-pointer" title="Tap a bar to comp it"></canvas>' +
+      '<button data-vb-take-play class="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs shrink-0">Play</button>' +
+      '<button data-vb-take-del class="h-7 px-2 rounded-lg bg-zinc-900 border border-zinc-800 text-xs text-zinc-400 shrink-0">Delete</button>';
+    wrap.appendChild(row);
+    const canvas = row.querySelector('canvas');
+    soVbDrawWave(canvas, take.buffer, compBars, bars);
+    canvas.onclick = e => {
+      const r = canvas.getBoundingClientRect();
+      const bar = soClamp(Math.floor((e.clientX - r.left) / r.width * bars), 0, bars - 1);
+      if (layer.comp[bar] === take.id) delete layer.comp[bar];
+      else layer.comp[bar] = take.id;
+      soVbInvalidate(); soVbPersist(); soVbRenderLayers();
+    };
+    row.querySelector('[data-vb-take-play]').onclick = async () => {
+      await initAudio(); soVbMaterialize();
+      if (!take.buffer) return;
+      const src = audioCtx.createBufferSource(); src.buffer = take.buffer;
+      src.connect(masterGain); src.start();
+    };
+    row.querySelector('[data-vb-take-del]').onclick = () => {
+      layer.takes = layer.takes.filter(t => t.id !== take.id);
+      Object.keys(layer.comp).forEach(bar => { if (layer.comp[bar] === take.id) delete layer.comp[bar]; });
+      soVbDeleteStoredTake(take.id);
+      soVbInvalidate(); soVbPersist(); soVbRenderLayers();
+    };
+  });
+}
+/* ---------- lyrics ---------- */
+function soVbLyricLines() {
+  return (soVb.lyrics || '').split('\n').map(s => s.trim()).filter(Boolean);
+}
+function soVbLyricActiveAt(pos) {
+  const lines = soVbLyricLines();
+  if (!lines.length) return -1;
+  const times = soVb.lyricTimes || [];
+  if (times.some(t => typeof t === 'number')) {
+    let active = -1;
+    lines.forEach((_, i) => { if (typeof times[i] === 'number' && pos >= times[i]) active = i; });
+    return active;
+  }
+  return Math.min(lines.length - 1, Math.floor(pos * lines.length));
+}
+function soVbRenderLyrics() {
+  const wrap = $('#soVbLyricLines');
+  if (!wrap) return;
+  const lines = soVbLyricLines();
+  wrap.innerHTML = lines.map((line, i) =>
+    '<div data-vb-line="' + i + '" class="px-2.5 py-1.5 rounded-lg text-sm text-zinc-400">' + soEsc(line) + '</div>').join('');
+  soVbLyricHighlight();
+}
+function soVbLyricHighlight(pos) {
+  const wrap = $('#soVbLyricLines');
+  if (!wrap) return -1;
+  const active = soVbLyricActiveAt(typeof pos === 'number' ? pos : soVbLoopPos());
+  wrap.querySelectorAll('[data-vb-line]').forEach(el => {
+    const on = +el.dataset.vbLine === active;
+    el.className = 'px-2.5 py-1.5 rounded-lg text-sm ' + (on ? 'bg-emerald-900/50 text-emerald-200 font-medium' : 'text-zinc-400');
+  });
+  return active;
+}
+/* ---------- test / debug API ---------- */
+SO.vocal = {
+  state: () => ({
+    layers: soVb.layers.map(l => ({ id: l.id, name: l.name, kind: l.kind, steps: l.steps,
+      mute: l.mute, solo: l.solo, vol: l.vol, pan: l.pan, preset: l.preset,
+      takes: l.takes.length, comp: Object.assign({}, l.comp) })),
+    recording: soVb.recording, keeperOn: soVb.keeperOn, latencyMs: soVb.latencyMs,
+    chain: Object.assign({}, soVb.chain), print: soVb.print,
+  }),
+  addLayer: kind => soVbAddLayer(kind).id,
+  removeLayer: soVbRemoveLayer,
+  layer: id => soVbLayer(id),
+  addTake: (layerId, buffer, name) => {
+    const layer = soVbLayer(layerId) || soVbLead();
+    const take = { id: 'vb' + soUid(), name: name || ('Take ' + (layer.takes.length + 1)),
+      buffer, bpm, bars: patternLengthBars, created: Date.now() };
+    layer.takes.push(take);
+    if (layer.takes.length === 1) for (let bar = 0; bar < patternLengthBars; bar++) layer.comp[bar] = take.id;
+    soVbStoreTake(take, layer.id);
+    soVbInvalidate(); soVbPersist(); soVbRenderLayers();
+    return take.id;
+  },
+  compAssign: (layerId, bar, takeId) => {
+    const layer = soVbLayer(layerId);
+    if (takeId) layer.comp[bar] = takeId; else delete layer.comp[bar];
+    soVbInvalidate(); soVbPersist(); soVbRenderLayers();
+  },
+  layerBuffer: id => soVbLayerBuffer(soVbLayer(id), audioCtx),
+  renderMix: print => soVbRenderMix(print),
+  renderLayerPrint: id => soVbRenderLayerPrint(soVbLayer(id)),
+  exportMix: toSamples => soVbExportMix(toSamples),
+  exportLayers: () => soVbExportLayers(),
+  recordToggle: soVbRecordToggle,
+  keeperToggle: soVbKeeperToggle,
+  micStart: soVbMicStart,
+  micStop: soVbMicStop,
+  slicePass: soVbSlicePass,
+  harmonyBuffer: (buf, steps) => soVbHarmonyBuffer(buf, steps, audioCtx),
+  buildChain: (ctx, cfg, curve) => soVbBuildChain(ctx, cfg, curve),
+  applyPreset: soVbApplyPreset,
+  setChain: patch => { Object.assign(soVb.chain, patch); soVbChainChanged(); },
+  setLyrics: (text, times) => { soVb.lyrics = text; soVb.lyricTimes = times || []; const ta = $('#soVbLyrics'); if (ta) ta.value = text; soVbPersist(); soVbRenderLyrics(); },
+  lyricActiveAt: soVbLyricActiveAt,
+  lyricHighlight: soVbLyricHighlight,
+  loopPos: soVbLoopPos,
+  loopDur: soVbLoopDur,
+  wavBlob: soVbWavBlob,
+};
+
 /* ================= Init ================= */
 soBuildSamplePanel();
 soBuildPianoControls();
@@ -5416,6 +6717,7 @@ soBuildAutoTune();
 soBuildAmbient();
 soBuildFretboard();
 soBuildDj();
+soBuildVocalBooth();
 soBuildLittleHands();
 soBuildTapTempo();
 soBuildScope();
