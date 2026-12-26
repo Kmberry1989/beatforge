@@ -11904,6 +11904,100 @@ SO.metronome = { toggle: soMetroToggle, open: soMetroOpen, countIn: soMetroCount
   state: () => soMetro, log: () => soMetroLog.slice() };
 
 
+/* ================= 22. Beat-group shading =================
+   Alternating shade per beat in the drum machine + piano roll,
+   stronger marker on beat 1 / bar start, current beat highlighted
+   during playback. Respects time signature (3/4 = 12-step bars,
+   6/8 = two dotted-quarter groups of 6). Toggle in Settings. */
+let soShadeOn = true;
+try { soShadeOn = localStorage.getItem('so-beat-shade') !== '0'; } catch (e) {}
+function soBeatGroupSteps() {
+  /* steps per beat group + steps per bar from the time signature */
+  const sig = timeSig || 4;
+  if (sig === 6) return { group: 6, bar: 12 };       // 6/8: two dotted quarters
+  return { group: 4, bar: sig * 4 };                  // x/4: quarter groups
+}
+function soShadeApply() {
+  document.body.classList.toggle('so-shade-off', !soShadeOn);
+  const { group, bar } = soBeatGroupSteps();
+  document.querySelectorAll('.pad[data-s]').forEach(p => {
+    const s = Number(p.dataset.s);
+    p.classList.toggle('so-beat-alt', Math.floor(s / group) % 2 === 1);
+    p.classList.toggle('so-beat-start', s % group === 0);
+    p.classList.toggle('so-bar-start', s % bar === 0);
+    p.dataset.beat = Math.floor((s % bar) / group) + 1;
+  });
+  document.querySelectorAll('.step-dot[data-i]').forEach(d => {
+    const s = Number(d.dataset.i);
+    d.classList.toggle('so-beat-alt', Math.floor(s / group) % 2 === 1);
+    d.classList.toggle('so-bar-start', s % bar === 0);
+  });
+  /* piano roll cells: 40px per step */
+  document.querySelectorAll('#pianoGrid [data-step]').forEach(c => {
+    const s = Number(c.dataset.step);
+    c.classList.toggle('so-cell-alt', Math.floor(s / group) % 2 === 1);
+    c.classList.toggle('so-cell-bar', s % bar === 0);
+  });
+}
+let soShadeBeat = -1;
+function soShadePlayhead() {
+  if (!soShadeOn) return;
+  const { group, bar } = soBeatGroupSteps();
+  const step = playMode === 'song' ? globalStep : currentStep;
+  const beatIdx = Math.floor(step / group);
+  if (beatIdx === soShadeBeat && isPlaying) return;
+  soShadeBeat = isPlaying ? beatIdx : -1;
+  const beatInBar = Math.floor((step % bar) / group) + 1;
+  document.querySelectorAll('.pad[data-s]').forEach(p => {
+    const s = Number(p.dataset.s);
+    p.classList.toggle('so-beat-now', isPlaying && Math.floor(s / group) === beatIdx);
+  });
+  const label = $('#soBeatLabel');
+  if (label) label.textContent = isPlaying ? 'Beat ' + beatInBar : '';
+}
+function soBuildBeatShade() {
+  if ($('#soShadeStyle')) return;
+  const style = document.createElement('style');
+  style.id = 'soShadeStyle';
+  style.textContent =
+    '.pad.so-beat-alt{box-shadow:inset 0 0 0 100px rgba(255,255,255,.055)}' +
+    '.pad.so-beat-start{border-left:2px solid rgba(255,255,255,.35)}' +
+    '.pad.so-bar-start{border-left:3px solid rgba(52,211,153,.8)}' +
+    '.pad.so-beat-now{box-shadow:inset 0 0 0 100px rgba(250,204,21,.16)}' +
+    '.pad.so-beat-alt.so-beat-now{box-shadow:inset 0 0 0 100px rgba(250,204,21,.22)}' +
+    '.step-dot.so-beat-alt{background:rgba(255,255,255,.18)}' +
+    '.step-dot.so-bar-start{outline:1px solid rgba(52,211,153,.7)}' +
+    '#pianoGrid .so-cell-alt{background:rgba(255,255,255,.045)}' +
+    '#pianoGrid .so-cell-bar{border-left:2px solid rgba(52,211,153,.55)}' +
+    'body.so-shade-off .pad.so-beat-alt,body.so-shade-off .pad.so-beat-now{box-shadow:none}' +
+    'body.so-shade-off .pad.so-beat-start,body.so-shade-off .pad.so-bar-start{border-left:none}' +
+    'body.so-shade-off #pianoGrid .so-cell-alt{background:transparent}' +
+    'body.so-shade-off #pianoGrid .so-cell-bar{border-left:none}';
+  document.head.appendChild(style);
+  /* beat label near the steps indicator */
+  const anchor = $('#stepsIndicator');
+  if (anchor && !$('#soBeatLabel')) {
+    const label = document.createElement('span');
+    label.id = 'soBeatLabel';
+    label.style.cssText = 'font-size:12px;font-weight:700;color:#facc15;margin-left:8px;min-width:52px;display:inline-block';
+    anchor.after(label);
+  }
+  const _renderSequencer = renderSequencer;
+  renderSequencer = function () { _renderSequencer(); soShadeApply(); };
+  const _renderPiano = renderPiano;
+  renderPiano = function () { _renderPiano(); soShadeApply(); };
+  const ts = $('#timeSig');
+  if (ts) ts.addEventListener('change', () => setTimeout(soShadeApply, 30));
+  setInterval(soShadePlayhead, 50);
+  soShadeApply();
+}
+SO.shade = {
+  apply: soShadeApply, groups: soBeatGroupSteps,
+  set: on => { soShadeOn = !!on; try { localStorage.setItem('so-beat-shade', on ? '1' : '0'); } catch (e) {} soShadeApply(); },
+  on: () => soShadeOn,
+};
+
+
 /* ================= Settings — dynamics, display, layout =================
    Kyle, Dec 26 2026: mobile-friendly dynamics (Off / 25 / 50 / 75 / 100%
    velocity, desktop too), a Settings specificity switch to the fine
@@ -12065,6 +12159,9 @@ function soSettingsRender() {
     '<div style="display:flex;gap:6px;margin-bottom:8px">' + modeBtn('simple', 'Simple') + modeBtn('specific', 'Specific') + '</div>' +
     dyn +
     '<div style="font-size:12px;font-weight:700;letter-spacing:.08em;color:#71717a;text-transform:uppercase;margin:20px 0 4px">Display</div>' +
+    '<button id="soShadeToggle" aria-pressed="' + (typeof soShadeOn !== 'undefined' && soShadeOn) + '" style="width:100%;min-height:48px;margin:6px 0;border-radius:12px;font-size:15px;font-weight:600;' +
+      ((typeof soShadeOn !== 'undefined' && soShadeOn) ? 'background:#059669;color:#fff;border:1px solid #059669' : 'background:#18181b;color:#d4d4d8;border:1px solid #27272a') +
+      '">Beat shading ' + ((typeof soShadeOn !== 'undefined' && soShadeOn) ? 'on' : 'off') + '</button>' +
     rows +
     '<button id="soLayoutReset" style="width:100%;min-height:48px;margin-top:16px;border-radius:12px;background:transparent;color:#f87171;border:1px solid #3f1d1d;font-size:15px;font-weight:600">Reset layout</button>';
   body.querySelectorAll('[data-dyn-step]').forEach(b => b.onclick = () => {
@@ -12116,6 +12213,8 @@ function soSettingsRender() {
     soSettings.layout.sizes[tab] = size;
     soSettingsPersist(); soLayoutApply(); soSettingsRender();
   });
+  const shadeTgl = $('#soShadeToggle');
+  if (shadeTgl) shadeTgl.onclick = () => { SO.shade.set(!SO.shade.on()); soSettingsRender(); };
   const reset = $('#soLayoutReset');
   if (reset) reset.onclick = () => {
     soSettings.layout = { order: [], hidden: [], sizes: {} };
@@ -12202,6 +12301,7 @@ soBuildBeatbox();
 soBuildLibrary();
 soBuildGuitarist();
 soBuildTunerMetro();
+soBuildBeatShade();
 soBuildSettings();
 renderSampleList();
 soJamInit();
