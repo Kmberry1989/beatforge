@@ -13185,7 +13185,7 @@ const SO_TAB_LABELS = {
   dj: 'DJ', vocal: 'Vocal', kit: 'Kit', band: 'Band', tracks: 'Tracks',
 };
 function soTabButtons() {
-  return [...document.querySelectorAll('header nav .tab-btn[data-tab]')];
+  return [...document.querySelectorAll('header .tab-btn[data-tab]')];
 }
 function soLayoutApply() {
   const nav = document.querySelector('header nav');
@@ -13197,7 +13197,12 @@ function soLayoutApply() {
   known.forEach(t => { if (!order.includes(t)) order.push(t); });
   order.forEach(t => {
     const b = btns.find(x => x.dataset.tab === t);
-    if (b) nav.appendChild(b);
+    if (!b) return;
+    /* grouped nav (section 29): keep each tab in its group sub-row,
+       global saved order decides order within the group */
+    const sub = document.querySelector('[data-so-subnav] [data-so-group-of="' + t + '"]') ||
+      document.querySelector('[data-so-subnav-for="' + (typeof soGroupOf === 'function' ? soGroupOf(t) : '') + '"]');
+    (sub || nav).appendChild(b);
   });
   const hidden = new Set(soSettings.layout.hidden || []);
   // Never hide everything: if the saved set covers all tabs, show all.
@@ -13215,6 +13220,7 @@ function soLayoutApply() {
     const first = order.map(t => btns.find(b => b.dataset.tab === t)).find(b => b && !hidden.has(b.dataset.tab));
     if (first) first.click();
   }
+  if (typeof soOrganizeRefresh === 'function') soOrganizeRefresh();
 }
 SO.layout = {
   apply: soLayoutApply,
@@ -13402,6 +13408,340 @@ function soBuildSettings() {
 }
 SO.settings = { open: () => { const o = $('#soSettingsOverlay'); if (o) { o.style.display = 'flex'; soSettingsRender(); } } };
 
+
+/* ================= 29. Organized nav + song route =================
+   Dec 27, 2026: 13 tabs condensed into 6 groups with a sub-tab row;
+   secondary tools moved from floating buttons into one Tools drawer;
+   header decluttered. No feature removed: original tab buttons and
+   tool buttons are moved, not recreated, so every handler, the
+   display options (hide/reorder/S-M-L), and saved layouts keep
+   working. Below the header, the song route is always visible:
+   patterns -> sections (Calm/Build/Chorus) -> song, with times,
+   playback highlight, tap-to-jump, and save-pattern-here. */
+const SO_GROUPS = [
+  { id: 'song', label: 'Song', tabs: ['project'] },
+  { id: 'create', label: 'Create', tabs: ['seq', 'piano', 'kit', 'fret'] },
+  { id: 'record', label: 'Record', tabs: ['tracks', 'vocal'] },
+  { id: 'perform', label: 'Perform', tabs: ['play', 'band', 'dj'] },
+  { id: 'mix', label: 'Mix', tabs: ['mixer', 'plugins'] },
+  { id: 'share', label: 'Share', tabs: ['jam'] },
+];
+function soGroupOf(tab) {
+  const g = SO_GROUPS.find(x => x.tabs.includes(tab));
+  return g ? g.id : 'create';
+}
+let soActiveGroup = 'create';
+let soRouteExpanded = false;
+
+function soOrganizeRefresh() {
+  const hidden = new Set((soSettings.layout && soSettings.layout.hidden) || []);
+  SO_GROUPS.forEach(g => {
+    const gb = document.querySelector('[data-so-group="' + g.id + '"]');
+    const sub = document.querySelector('[data-so-subnav-for="' + g.id + '"]');
+    const anyVisible = g.tabs.some(t => !hidden.has(t) &&
+      document.querySelector('header .tab-btn[data-tab="' + t + '"]'));
+    if (gb) {
+      gb.style.display = anyVisible ? '' : 'none';
+      const on = g.id === soActiveGroup;
+      gb.setAttribute('aria-pressed', String(on));
+      gb.style.background = on ? '#27272a' : 'transparent';
+      gb.style.color = on ? '#fff' : '#a1a1aa';
+    }
+    if (sub) sub.style.display = (g.id === soActiveGroup && anyVisible) ? 'flex' : 'none';
+  });
+}
+
+function soRouteSectionStarts() {
+  const starts = [];
+  let acc = 0;
+  SECTIONS.forEach((sec, i) => {
+    starts.push(acc);
+    acc += (sections.bars[i] || 1) * 16;
+  });
+  return { starts, total: acc };
+}
+function soRouteClipsIn(i) {
+  const { starts } = soRouteSectionStarts();
+  const end = starts[i] + (sections.bars[i] || 1) * 16;
+  return arrangement
+    .filter(a => a.startStep >= starts[i] && a.startStep < end)
+    .sort((a, b) => a.startStep - b.startStep)
+    .map(a => ({ a, c: projectClips[a.clipId] }))
+    .filter(x => x.c);
+}
+function soRouteRender() {
+  const host = $('#soRouteSections');
+  if (!host) return;
+  const { starts, total } = soRouteSectionStarts();
+  const pos = soTlPosStep();
+  const posInRoute = total ? ((pos % total) + total) % total : 0;
+  let derived = 0;
+  starts.forEach((s, i) => { if (posInRoute >= s) derived = i; });
+  const current = sections.enabled ? sections.active : derived;
+  const stepDur = soTlStepDur();
+  host.innerHTML = SECTIONS.map((sec, i) => {
+    const bars = sections.bars[i] || 1;
+    const clips = soRouteClipsIn(i);
+    const chips = clips.length
+      ? clips.map(({ a, c }) =>
+          '<button data-so-route-clip="' + a.id + '" class="so-route-chip" title="' +
+          soEsc(c.name) + '">' + soEsc(c.name) + '</button>').join('')
+      : '<span class="so-route-chip so-route-live">Live pattern</span>';
+    const on = i === current;
+    const prog = on && isPlaying
+      ? Math.max(0, Math.min(100, ((posInRoute - starts[i]) / (bars * 16)) * 100)) : 0;
+    return '<div data-so-route-sec="' + i + '" role="button" tabindex="0" ' +
+      'aria-label="' + sec.name + ' section" class="so-route-sec' + (on ? ' so-route-on' : '') + '" ' +
+      'style="flex:' + bars + ' 1 0;border-color:' + (on ? sec.color : '#27272a') + '">' +
+      '<div class="so-route-fill" style="width:' + prog + '%;background:' + sec.color + '"></div>' +
+      '<div class="so-route-head"><span style="color:' + sec.color + ';font-weight:700">' +
+        sec.name + '</span>' +
+        '<span class="so-route-time mono">' + soTlFmtTime(starts[i] * stepDur) + '–' +
+        soTlFmtTime((starts[i] + bars * 16) * stepDur) + '</span></div>' +
+      '<div class="so-route-chips">' + chips + '</div></div>';
+  }).join('');
+  host.querySelectorAll('[data-so-route-sec]').forEach(el => {
+    el.onclick = e => {
+      if (e.target.closest('[data-so-route-clip]')) return;
+      soRouteJump(+el.dataset.soRouteSec);
+    };
+  });
+  host.querySelectorAll('[data-so-route-clip]').forEach(b => {
+    b.onclick = () => {
+      const a = arrangement.find(x => String(x.id) === b.dataset.soRouteClip);
+      if (!a) return;
+      soTlSeek(a.startStep, true);
+      const pb = document.querySelector('header .tab-btn[data-tab="project"]');
+      if (pb) pb.click();
+      soRouteRender();
+    };
+  });
+  const meta = $('#soRouteMeta');
+  if (meta) {
+    meta.textContent = 'Song ' + soTlFmtTime(total * stepDur) +
+      (soTl.loopOn ? ' · Loop bar ' + (Math.floor(soTl.loopStart / 16) + 1) +
+        '–' + Math.ceil(soTl.loopEnd / 16) : '') +
+      (sections.enabled ? '' : ' · Sections off');
+  }
+  const strip = $('#soRouteStrip');
+  if (strip) strip.classList.toggle('so-route-expanded', soRouteExpanded);
+}
+function soRouteJump(i) {
+  const { starts } = soRouteSectionStarts();
+  sections.active = i;
+  sections.enabled = true;
+  sectionStepsLeft = sections.bars[i] * 16;
+  if (typeof renderSections === 'function') renderSections();
+  if (typeof updateSectionUI === 'function') updateSectionUI();
+  soTlSeek(starts[i], true);
+  soRouteRender();
+}
+/* Pattern -> section -> song: save the live drum pattern as a clip
+   placed at the selected section's start in the arrangement. */
+function soRouteSavePatternHere() {
+  const i = sections.active || 0;
+  const { starts } = soRouteSectionStarts();
+  const id = 'clip_' + Date.now() + '_' + Math.floor(Math.random() * 1e6);
+  const name = SECTIONS[i].name + ' pattern';
+  projectClips[id] = { type: 'seq', data: JSON.parse(JSON.stringify(pattern)),
+    length: patternLengthBars * 16, name };
+  arrangement.push({ id: Math.random(), clipId: id, trackId: 'drums',
+    startStep: starts[i], length: patternLengthBars * 16 });
+  if (typeof renderProjectTimeline === 'function') renderProjectTimeline();
+  soRouteRender();
+  toast('Pattern saved into ' + SECTIONS[i].name);
+}
+
+function soBuildOrganize() {
+  if ($('#soGroupNav')) return;
+  const header = document.querySelector('header');
+  const nav = header && header.querySelector('nav');
+  if (!header || !nav) return;
+  const style = document.createElement('style');
+  style.textContent =
+    '.so-group-btn{flex:1;min-height:40px;border-radius:10px;font-size:13px;font-weight:700;border:1px solid transparent;background:transparent;color:#a1a1aa}' +
+    '.so-subnav{display:none;align-items:center;gap:4px;overflow-x:auto;scrollbar-width:none;min-width:0;flex:1;padding:2px}' +
+    '.so-subnav::-webkit-scrollbar{display:none}' +
+    '.so-subnav .tab-btn{flex-shrink:0;min-height:36px}' +
+    '#soRouteStrip{display:flex;align-items:stretch;gap:6px;padding:6px 8px;border-top:1px solid #18181b;background:rgba(9,9,11,.85)}' +
+    '.so-route-sec{position:relative;overflow:hidden;border:1px solid #27272a;border-radius:12px;padding:4px 8px;min-width:0;cursor:pointer;background:#101013}' +
+    '.so-route-fill{position:absolute;left:0;top:0;bottom:0;opacity:.18;pointer-events:none}' +
+    '.so-route-head{position:relative;display:flex;justify-content:space-between;gap:6px;font-size:12px;white-space:nowrap}' +
+    '.so-route-time{color:#71717a;font-size:10px}' +
+    '.so-route-chips{position:relative;display:flex;gap:4px;overflow:hidden;margin-top:2px}' +
+    '.so-route-chip{font-size:10px;line-height:1;padding:4px 6px;border-radius:999px;background:#1c1c21;color:#d4d4d8;border:1px solid #2c2c33;white-space:nowrap;max-width:130px;overflow:hidden;text-overflow:ellipsis}' +
+    '.so-route-live{color:#8b8b96}' +
+    '#soToolbar{flex-wrap:nowrap!important;overflow-x:auto;scrollbar-width:none;padding-bottom:4px}' +
+    '#soToolbar>*{flex-shrink:0}#soToolbar::-webkit-scrollbar{display:none}' +
+    'html,body{overflow-x:hidden}' +
+    '.so-drawer-btn{width:100%;min-height:52px;border-radius:14px;background:#18181b;color:#e4e4e7;border:1px solid #27272a;font-size:14px;font-weight:600;padding:8px 12px;text-align:left}' +
+    '@media (max-width:640px){.so-route-time{display:none}.so-route-sec:not(.so-route-on) .so-route-chips{display:none}' +
+    '#soRouteStrip.so-route-expanded .so-route-time{display:inline}' +
+    '#soRouteStrip.so-route-expanded .so-route-chips{display:flex}' +
+    '#soProjName,#soAutosaveAt,#soRouteMeta{display:none!important}' +
+    '#soSubRow{flex-wrap:wrap}.so-subnav{flex:1 1 100%}' +
+    '.so-group-btn{font-size:12px;padding:0 2px}#soToolsBtn{padding:0 10px!important}' +
+    'html,body{overflow-x:hidden}}';
+  document.head.appendChild(style);
+
+  /* --- group row + sub-tab row --- */
+  const row2 = nav.closest('div');
+  const groupRow = document.createElement('div');
+  groupRow.id = 'soGroupNav';
+  groupRow.style.cssText = 'display:flex;align-items:center;gap:4px;padding:2px 8px 0';
+  groupRow.innerHTML = SO_GROUPS.map(g =>
+    '<button class="so-group-btn" data-so-group="' + g.id + '" aria-pressed="false">' +
+    g.label + '</button>').join('') +
+    '<button id="soToolsBtn" class="so-group-btn" style="flex:0 0 auto;padding:0 14px;background:#18181b;border-color:#27272a;color:#e4e4e7">Tools</button>';
+  const subRow = document.createElement('div');
+  subRow.id = 'soSubRow';
+  subRow.style.cssText = 'display:flex;align-items:center;gap:6px;padding:2px 8px 6px';
+  SO_GROUPS.forEach(g => {
+    const sub = document.createElement('nav');
+    sub.className = 'so-subnav';
+    sub.dataset.soSubnavFor = g.id;
+    sub.setAttribute('aria-label', g.label);
+    subRow.appendChild(sub);
+  });
+  /* move original tab buttons into their group sub-rows */
+  soTabButtons().forEach(b => {
+    const sub = subRow.querySelector('[data-so-subnav-for="' + soGroupOf(b.dataset.tab) + '"]');
+    if (sub) sub.appendChild(b);
+    b.addEventListener('click', () => {
+      soActiveGroup = soGroupOf(b.dataset.tab);
+      soOrganizeRefresh();
+    });
+  });
+  /* key/scale + project name/save/projects ride the sub row */
+  const keyWrap = $('#soHeaderKey');
+  if (keyWrap) { keyWrap.style.flexShrink = '0'; subRow.appendChild(keyWrap); }
+  const saveBtn = $('#savePreset'), loadBtn = $('#loadPreset');
+  const nameEl = $('#soProjName'), autoEl = $('#soAutosaveAt');
+  if (nameEl) subRow.appendChild(nameEl);
+  if (autoEl) subRow.appendChild(autoEl);
+  if (saveBtn) { saveBtn.style.minHeight = '36px'; subRow.appendChild(saveBtn); }
+  if (loadBtn) { loadBtn.style.minHeight = '36px'; subRow.appendChild(loadBtn); }
+  /* account chip: floating -> header group row */
+  const acct = $('#soAcctChip');
+  if (acct) {
+    acct.style.cssText = 'flex:0 0 auto;height:36px;padding:0 12px;border-radius:10px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:12px;font-weight:700';
+    const shareSub = subRow.querySelector('[data-so-subnav-for="share"]');
+    if (shareSub) shareSub.appendChild(acct);
+  }
+  header.appendChild(groupRow);
+  header.appendChild(subRow);
+  if (row2) row2.style.display = 'none';
+  groupRow.querySelectorAll('[data-so-group]').forEach(b => {
+    b.onclick = () => {
+      soActiveGroup = b.dataset.soGroup;
+      soOrganizeRefresh();
+      /* land on the group's active tab, else its first visible tab */
+      const g = SO_GROUPS.find(x => x.id === soActiveGroup);
+      const hidden = new Set((soSettings.layout && soSettings.layout.hidden) || []);
+      const cur = g.tabs.map(t => document.querySelector('header .tab-btn[data-tab="' + t + '"]'))
+        .find(x => x && x.classList.contains('active') && !hidden.has(x.dataset.tab));
+      const first = g.tabs.map(t => document.querySelector('header .tab-btn[data-tab="' + t + '"]'))
+        .find(x => x && !hidden.has(x.dataset.tab));
+      const target = cur || first;
+      if (target && !target.classList.contains('active')) target.click();
+      soOrganizeRefresh();
+    };
+  });
+
+  /* --- song route strip, always visible under the nav --- */
+  const strip = document.createElement('div');
+  strip.id = 'soRouteStrip';
+  strip.innerHTML =
+    '<button id="soRouteSong" style="flex:0 0 auto;border-radius:12px;background:#18181b;color:#fff;border:1px solid #27272a;font-size:12px;font-weight:800;padding:4px 10px">Song' +
+      '<span id="soRouteMeta" style="display:block;font-size:9px;font-weight:500;color:#8b8b96;white-space:nowrap"></span></button>' +
+    '<div id="soRouteSections" style="display:flex;gap:6px;flex:1;min-width:0"></div>' +
+    '<button id="soRouteSave" title="Save live pattern into selected section" style="flex:0 0 auto;border-radius:12px;background:#064e3b;color:#d1fae5;border:1px solid #065f46;font-size:11px;font-weight:700;padding:4px 10px">Save here</button>' +
+    '<button id="soRouteExpand" aria-label="Expand song route" style="flex:0 0 auto;width:36px;border-radius:12px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:14px">⇕</button>';
+  header.appendChild(strip);
+  strip.querySelector('#soRouteSong').onclick = () => {
+    const pb = document.querySelector('header .tab-btn[data-tab="project"]');
+    if (pb) pb.click();
+  };
+  strip.querySelector('#soRouteSave').onclick = soRouteSavePatternHere;
+  strip.querySelector('#soRouteExpand').onclick = () => {
+    soRouteExpanded = !soRouteExpanded;
+    soRouteRender();
+  };
+  soRouteRender();
+  setInterval(soRouteRender, 400);
+
+  /* --- Tools drawer: every floating/secondary button, moved --- */
+  const drawer = document.createElement('div');
+  drawer.id = 'soToolsDrawer';
+  drawer.style.cssText = 'position:fixed;inset:0;z-index:95;background:rgba(0,0,0,.65);display:none;align-items:flex-end;justify-content:center';
+  drawer.innerHTML =
+    '<div role="dialog" aria-label="Tools" style="background:#09090b;border:1px solid #27272a;border-bottom:none;border-radius:20px 20px 0 0;width:100%;max-width:560px;max-height:90dvh;overflow-y:auto;padding:14px 16px 24px">' +
+      '<div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">' +
+        '<div style="font-size:17px;font-weight:700;color:#fff;flex:1">Tools</div>' +
+        '<button id="soToolsClose" aria-label="Close tools" style="min-width:48px;min-height:48px;border-radius:12px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:18px">✕</button></div>' +
+      '<div id="soToolsGrid" style="display:grid;grid-template-columns:1fr 1fr;gap:8px"></div></div>';
+  document.body.appendChild(drawer);
+  const grid = drawer.querySelector('#soToolsGrid');
+  const closeDrawer = () => { drawer.style.display = 'none'; };
+  drawer.querySelector('#soToolsClose').onclick = closeDrawer;
+  drawer.addEventListener('click', e => { if (e.target === drawer) closeDrawer(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(); });
+  $('#soToolsBtn').onclick = () => { drawer.style.display = 'flex'; };
+  /* move real buttons in (handlers + ids preserved); label + close on tap
+     for actions that open their own sheet */
+  const moveIn = (el, label) => {
+    if (!el) return;
+    el.classList.add('so-drawer-btn');
+    el.style.cssText = '';
+    el.classList.add('so-drawer-btn');
+    if (label) el.textContent = label;
+    grid.appendChild(el);
+    el.addEventListener('click', () => setTimeout(closeDrawer, 60));
+  };
+  moveIn($('#soGtMenuBtn'));
+  moveIn($('#soTunerFab'));
+  moveIn($('#soMetroFab'), 'Click on/off');
+  moveIn($('#soMetroSettingsBtn'));
+  moveIn($('#soBankMenuBtn'));
+  moveIn($('#soSettingsBtn'), 'Settings');
+  moveIn($('#soVelChip'));
+  moveIn($('#templateBtn'));
+  moveIn($('#recMicBtn'));
+  moveIn($('#exportAudioBtn'));
+  moveIn($('#midiBtn'), 'MIDI');
+  moveIn($('#themeToggle'), 'Theme');
+  const install = $('#installBtn');
+  if (install) moveIn(install, 'Install app');
+  /* library lives in the piano toolbar too; drawer entry opens it */
+  const libBtn = document.createElement('button');
+  libBtn.className = 'so-drawer-btn';
+  libBtn.textContent = 'Sound Library';
+  libBtn.onclick = () => { closeDrawer(); const b = $('#soLibBtn'); if (b) b.click(); };
+  grid.appendChild(libBtn);
+  /* hide the old floating shells */
+  const toolsFab = $('#soToolsFab');
+  if (toolsFab && toolsFab.parentNode) toolsFab.parentNode.style.display = 'none';
+  const cluster = $('#soSettingsCluster');
+  if (cluster) cluster.style.display = 'none';
+  const gtFab = $('#soGtFab');
+  if (gtFab) gtFab.style.display = 'none';
+
+  /* start on the active tab's group */
+  const active = document.querySelector('header .tab-btn.active[data-tab]');
+  if (active) soActiveGroup = soGroupOf(active.dataset.tab);
+  /* blank-start boot never rendered the drum grid (only project
+     restore / preset load did); render it if empty */
+  if (!document.querySelector('#sequencer .pad') &&
+      typeof renderSequencer === 'function') renderSequencer();
+  soLayoutApply();
+  soOrganizeRefresh();
+}
+SO.organize = { groups: SO_GROUPS, groupOf: soGroupOf,
+  activeGroup: () => soActiveGroup, refresh: soOrganizeRefresh,
+  route: { render: soRouteRender, jump: soRouteJump,
+    savePatternHere: soRouteSavePatternHere, clipsIn: soRouteClipsIn } };
+
+
 /* ================= Init ================= */
 soBuildSamplePanel();
 soBuildPianoControls();
@@ -13435,6 +13775,7 @@ soBuildPatternBank();
 soBuildAccounts();
 soBuildAutosave();
 soBuildSettings();
+soBuildOrganize();
 renderSampleList();
 soJamInit();
 soLoadSharedHash();
