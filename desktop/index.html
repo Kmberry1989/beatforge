@@ -5,6 +5,27 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <title>Sounding Out — Studio</title>
 <meta name="theme-color" content="#050507">
+<script>
+/* Visual mode boot: resolve before first paint so Light/Paper never
+   flash dark. Stored mode lives in bf7_theme (same key the old binary
+   toggle used; 'dark'/'light' values migrate as-is, no value = System). */
+(function () {
+  var modes = ['system', 'dark', 'light', 'paper', 'trippy', 'neon'];
+  var mode = 'system';
+  try { mode = localStorage.getItem('bf7_theme') || 'system'; } catch (e) {}
+  if (modes.indexOf(mode) < 0) mode = 'system';
+  var resolved = mode === 'system'
+    ? (window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark')
+    : mode;
+  var root = document.documentElement;
+  root.dataset.theme = mode;
+  root.dataset.resolved = resolved;
+  root.classList.toggle('dark', resolved !== 'light' && resolved !== 'paper');
+  var meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content',
+    { dark: '#050507', light: '#ececef', paper: '#efe3cb', trippy: '#160a2e', neon: '#050818' }[resolved]);
+})();
+</script>
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
 <link rel="apple-touch-icon" href="icon-192.png">
@@ -94,6 +115,324 @@
   }
   img, canvas, svg { -webkit-user-drag: none; }
   main, section { overscroll-behavior: contain; }
+</style>
+<style id="so-theme-style">
+  /* ================= Visual modes (Dec 30, 2026) =================
+     Six modes: System / Dark / Light / Paper / Trippy / Neon.
+     html[data-theme] = chosen mode; html[data-resolved] = palette in
+     effect (System resolves to light/dark). Dark keeps the original
+     studio look untouched; the other palettes restyle the hardcoded
+     zinc Tailwind classes + common inline-styled surfaces via
+     variables. Stylesheet !important beats inline non-important
+     styles, so no markup rewrite is needed. */
+  html[data-resolved="light"] { color-scheme: light; background: #ececef; }
+  html[data-resolved="paper"] { color-scheme: light; background: #efe3cb; }
+  html[data-resolved="dark"] { color-scheme: dark; background: #050507; }
+  html[data-resolved="trippy"] { color-scheme: dark; background: #160a2e; }
+  html[data-resolved="neon"] { color-scheme: dark; background: #050818; }
+
+  html[data-resolved="light"] {
+    --so-bg:#ececef; --so-panel:#ffffff; --so-panel2:#f4f4f5;
+    --so-control:#e2e2e7; --so-active:#cfcfd8; --so-strong:#a8a8b3;
+    --so-text:#17171c; --so-muted:#3c3c45; --so-faint:#595964;
+    --so-border:#cfcfd8; --so-border2:#aeaeb9;
+    --so-header:rgba(255,255,255,.88);
+    --seq-bg:#ececef; --pad:#d9d9e0; --border:rgba(0,0,0,.14); --muted:#4b4b56;
+  }
+  html[data-resolved="paper"] {
+    --so-bg:#efe3cb; --so-panel:#fbf3e0; --so-panel2:#f5ead0;
+    --so-control:#e9dcbc; --so-active:#dcc99e; --so-strong:#b49b6d;
+    --so-text:#37291a; --so-muted:#5a4630; --so-faint:#755e3f;
+    --so-border:#d3bf97; --so-border2:#bda276;
+    --so-header:rgba(251,243,224,.9);
+    --seq-bg:#efe3cb; --pad:#e0d0ab; --border:rgba(90,64,32,.25); --muted:#6b543a;
+  }
+  html[data-resolved="trippy"] {
+    --so-bg:transparent; --so-panel:rgba(26,9,52,.58); --so-panel2:rgba(26,9,52,.46);
+    --so-control:rgba(255,255,255,.11); --so-active:rgba(255,255,255,.24); --so-strong:rgba(255,255,255,.38);
+    --so-text:#faf5ff; --so-muted:#e9d5ff; --so-faint:#cdb4f6;
+    --so-border:rgba(255,255,255,.24); --so-border2:rgba(255,255,255,.42);
+    --so-header:rgba(22,8,44,.62);
+    --seq-bg:rgba(22,8,44,.55); --pad:rgba(255,255,255,.13); --border:rgba(255,255,255,.22); --muted:#e9d5ff;
+  }
+  html[data-resolved="neon"] {
+    --so-bg:transparent; --so-panel:rgba(4,12,36,.74); --so-panel2:rgba(4,12,36,.6);
+    --so-control:rgba(34,211,238,.11); --so-active:rgba(34,211,238,.28); --so-strong:rgba(34,211,238,.45);
+    --so-text:#ecfeff; --so-muted:#b8f1fc; --so-faint:#7dd8ec;
+    --so-border:rgba(34,211,238,.34); --so-border2:rgba(34,211,238,.55);
+    --so-header:rgba(3,8,28,.66);
+    --seq-bg:rgba(3,8,28,.58); --pad:rgba(34,211,238,.13); --border:rgba(34,211,238,.3); --muted:#b8f1fc;
+  }
+
+  /* Shader canvas + CSS gradient fallback (shown if WebGL is unavailable) */
+  #soShaderBg { position: fixed; inset: 0; width: 100%; height: 100%; z-index: 0; pointer-events: none; display: none; }
+  html:is([data-resolved="trippy"],[data-resolved="neon"]) #soShaderBg { display: block; }
+  html:is([data-resolved="trippy"],[data-resolved="neon"]) #app { position: relative; z-index: 1; }
+  html[data-resolved="trippy"] body {
+    background: radial-gradient(120% 90% at 20% 10%, #7c3aed 0%, transparent 55%),
+                radial-gradient(110% 90% at 85% 85%, #db2777 0%, transparent 55%),
+                radial-gradient(90% 80% at 60% 30%, #0e7490 0%, transparent 60%),
+                linear-gradient(160deg, #2e1065, #160a2e 70%) !important;
+  }
+  html[data-resolved="neon"] body {
+    background: radial-gradient(100% 70% at 50% 0%, #312e81 0%, transparent 60%),
+                linear-gradient(180deg, #0b0630 0%, #050818 55%, #1b0533 100%) !important;
+  }
+
+  /* ---- shared surface mapping for every non-dark palette ---- */
+  html:not([data-resolved="dark"]) body { background-color: var(--so-bg) !important; color: var(--so-text) !important; }
+  html:not([data-resolved="dark"]) header { background: var(--so-header) !important; border-color: var(--so-border) !important; }
+  html:not([data-resolved="dark"]) .bg-zinc-950,
+  html:not([data-resolved="dark"]) [class~="bg-zinc-950/70"],
+  html:not([data-resolved="dark"]) [class~="bg-zinc-950/80"],
+  html:not([data-resolved="dark"]) [class~="bg-zinc-950/90"],
+  html:not([data-resolved="dark"]) [class~="bg-zinc-950/50"],
+  html:not([data-resolved="dark"]) [class~="bg-zinc-950/40"] { background-color: var(--so-panel) !important; }
+  html:not([data-resolved="dark"]) .bg-zinc-900,
+  html:not([data-resolved="dark"]) [class~="bg-zinc-900/60"],
+  html:not([data-resolved="dark"]) [class~="bg-zinc-900/80"],
+  html:not([data-resolved="dark"]) [class~="bg-zinc-900/70"],
+  html:not([data-resolved="dark"]) [class~="bg-zinc-900/50"],
+  html:not([data-resolved="dark"]) [class~="bg-zinc-900/40"] { background-color: var(--so-control) !important; }
+  html:not([data-resolved="dark"]) .bg-zinc-800 { background-color: var(--so-active) !important; }
+  html:not([data-resolved="dark"]) .bg-zinc-700 { background-color: var(--so-strong) !important; }
+  html:not([data-resolved="dark"]) .bg-zinc-600 { background-color: var(--so-border2) !important; }
+  html:not([data-resolved="dark"]) [class~="bg-[#050507]"] { background-color: var(--so-bg) !important; }
+  html:not([data-resolved="dark"]) [class~="bg-black/70"] { background-color: var(--so-header) !important; }
+  html:not([data-resolved="dark"]) .text-zinc-100,
+  html:not([data-resolved="dark"]) .text-zinc-200,
+  html:not([data-resolved="dark"]) .text-zinc-300 { color: var(--so-text) !important; }
+  html:not([data-resolved="dark"]) .text-zinc-400 { color: var(--so-muted) !important; }
+  html:not([data-resolved="dark"]) .text-zinc-500,
+  html:not([data-resolved="dark"]) .text-zinc-600 { color: var(--so-faint) !important; }
+  html:not([data-resolved="dark"]) .text-zinc-700 { color: var(--so-muted) !important; }
+  html:not([data-resolved="dark"]) .border-zinc-900,
+  html:not([data-resolved="dark"]) .border-zinc-800,
+  html:not([data-resolved="dark"]) [class~="border-zinc-800/80"],
+  html:not([data-resolved="dark"]) [class~="border-zinc-900/70"],
+  html:not([data-resolved="dark"]) [class~="border-zinc-900/50"] { border-color: var(--so-border) !important; }
+  html:not([data-resolved="dark"]) .border-zinc-700,
+  html:not([data-resolved="dark"]) .border-zinc-600 { border-color: var(--so-border2) !important; }
+  html:not([data-resolved="dark"]) .hover\:bg-zinc-800:hover { background-color: var(--so-active) !important; }
+  html:not([data-resolved="dark"]) .hover\:bg-zinc-700:hover { background-color: var(--so-strong) !important; }
+  html:not([data-resolved="dark"]) .hover\:text-zinc-200:hover { color: var(--so-text) !important; }
+  html:not([data-resolved="dark"]) .hover\:border-zinc-700:hover { border-color: var(--so-border2) !important; }
+  html:not([data-resolved="dark"]) .bg-zinc-800.text-white,
+  html:not([data-resolved="dark"]) .bg-zinc-700.text-white { color: var(--so-text) !important; }
+  html:not([data-resolved="dark"]) .tab-btn { color: var(--so-muted) !important; }
+  html:not([data-resolved="dark"]) .tab-btn.active { background-color: var(--so-active) !important; color: var(--so-text) !important; }
+  html:not([data-resolved="dark"]) input,
+  html:not([data-resolved="dark"]) select,
+  html:not([data-resolved="dark"]) textarea { color: var(--so-text); }
+  html:not([data-resolved="dark"]) ::placeholder { color: var(--so-faint) !important; opacity: 1; }
+
+  /* inline-styled surfaces (sounding-out.js builds most panels inline);
+     canvas displays keep their dark inset so waveforms stay readable */
+  html:not([data-resolved="dark"]) [style*="background:#09090b"]:not(canvas),
+  html:not([data-resolved="dark"]) [style*="background: #09090b"]:not(canvas),
+  html:not([data-resolved="dark"]) [style*="background:rgba(9,9,11"]:not(canvas) { background-color: var(--so-panel) !important; }
+  html:not([data-resolved="dark"]) [style*="background:#18181b"]:not(canvas),
+  html:not([data-resolved="dark"]) [style*="background: #18181b"]:not(canvas),
+  html:not([data-resolved="dark"]) [style*="background:rgba(24,24,27"]:not(canvas),
+  html:not([data-resolved="dark"]) [style*="background:#1c1c21"]:not(canvas) { background-color: var(--so-control) !important; }
+  html:not([data-resolved="dark"]) [style*="background:#27272a"]:not(canvas),
+  html:not([data-resolved="dark"]) [style*="background: #27272a"]:not(canvas) { background-color: var(--so-active) !important; }
+  html:not([data-resolved="dark"]) [style*="background:#101013"]:not(canvas) { background-color: var(--so-panel2) !important; }
+  html:not([data-resolved="dark"]) [style*="color:#d4d4d8"],
+  html:not([data-resolved="dark"]) [style*="color:#e4e4e7"] { color: var(--so-text) !important; }
+  html:not([data-resolved="dark"]) [style*="color:#a1a1aa"] { color: var(--so-muted) !important; }
+  html:not([data-resolved="dark"]) [style*="color:#71717a"],
+  html:not([data-resolved="dark"]) [style*="color:#8b8b96"],
+  html:not([data-resolved="dark"]) [style*="color:#52525b"] { color: var(--so-faint) !important; }
+  html:not([data-resolved="dark"]) [style*="border:1px solid #27272a"],
+  html:not([data-resolved="dark"]) [style*="border:1px solid #18181b"],
+  html:not([data-resolved="dark"]) [style*="border-color:#27272a"],
+  html:not([data-resolved="dark"]) [style*="border-color: #27272a"] { border-color: var(--so-border) !important; }
+
+  /* organized nav + song route + tools drawer (injected styles) */
+  html:not([data-resolved="dark"]) .so-group-btn { color: var(--so-faint) !important; background: transparent !important; }
+  html:not([data-resolved="dark"]) .so-group-btn[aria-pressed="true"] { background: var(--so-active) !important; color: var(--so-text) !important; }
+  html:not([data-resolved="dark"]) #soToolsBtn { background: var(--so-control) !important; color: var(--so-text) !important; border-color: var(--so-border) !important; }
+  html:not([data-resolved="dark"]) #soRouteStrip { background: var(--so-panel2) !important; border-top-color: var(--so-border) !important; }
+  html:not([data-resolved="dark"]) .so-route-sec { background: var(--so-panel) !important; border-color: var(--so-border) !important; }
+  html:not([data-resolved="dark"]) .so-route-chip { background: var(--so-control) !important; color: var(--so-text) !important; border-color: var(--so-border) !important; }
+  html:not([data-resolved="dark"]) .so-route-time,
+  html:not([data-resolved="dark"]) .so-route-live { color: var(--so-faint) !important; }
+  html:not([data-resolved="dark"]) .so-drawer-btn { background: var(--so-control) !important; color: var(--so-text) !important; border-color: var(--so-border) !important; }
+
+  /* sequencer / piano shared bits */
+  html:not([data-resolved="dark"]) .step-dot.on { background: var(--so-text) !important; box-shadow: 0 0 8px var(--so-border2) !important; }
+  html:not([data-resolved="dark"]) .grid-bg {
+    background-image: linear-gradient(var(--so-border) 1px, transparent 1px),
+                      linear-gradient(90deg, var(--so-border) 1px, transparent 1px) !important;
+    background-size: 20px 20px;
+  }
+  html:not([data-resolved="dark"]) .knob { background: var(--so-active) !important; }
+  html:not([data-resolved="dark"]) ::-webkit-scrollbar-thumb { background: var(--so-border2); }
+
+  /* ---- bright palettes (Light + Paper): darken accents for contrast ---- */
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="color:#fff"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="color: #fff"] { color: var(--so-text) !important; }
+  /* white stays white on solid accent buttons */
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="background:#059669"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="background:#dc2626"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="background:#b45309"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="background:#10b981"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="background:#065f46"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="background:#064e3b"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) .bg-emerald-500,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .bg-emerald-600,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .bg-emerald-700,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .bg-red-500,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .bg-red-600,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .bg-cyan-600,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .bg-violet-600,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .bg-amber-600,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .bg-rose-500,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .bg-orange-800 { color: #fff !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-emerald-200,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-emerald-300,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-emerald-400 { color: #047857 !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-cyan-200,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-cyan-300,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-cyan-400 { color: #0e7490 !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-violet-300 { color: #6d28d9 !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-amber-200,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-amber-300,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-amber-400,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-amber-500,
+  html:is([data-resolved="light"],[data-resolved="paper"]) [class~="text-amber-200/80"] { color: #b45309 !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-orange-400 { color: #c2410c !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-red-200,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-red-300,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-red-400 { color: #b91c1c !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-rose-200,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-rose-300,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-rose-400 { color: #be123c !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .text-teal-300 { color: #0f766e !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) [class*="bg-emerald-9"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [class~="bg-emerald-500/10"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [class~="bg-emerald-500/15"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [class~="bg-emerald-500/25"] { background-color: #d3f0e2 !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) [class*="bg-cyan-9"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [class~="bg-cyan-500/20"] { background-color: #cffafe !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) [class~="bg-violet-600/20"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [class~="bg-violet-600/30"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [class~="bg-violet-500/20"] { background-color: #ede9fe !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) [class*="bg-amber-9"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [class~="bg-amber-500/10"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [class~="bg-amber-500/25"] { background-color: #fef0c7 !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) [class~="bg-orange-900/50"] { background-color: #ffedd5 !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) [class*="bg-red-9"] { background-color: #fee2e2 !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) [class*="bg-rose-9"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [class~="bg-rose-600/50"] { background-color: #ffe4e6 !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="color:#34d399"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="color:#6ee7b7"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="color:#059669"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="color:#10b981"] { color: #047857 !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="color:#f87171"] { color: #b91c1c !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="color:#f59e0b"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="color:#fbbf24"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="color:#facc15"] { color: #b45309 !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="color:#38bdf8"] { color: #0369a1 !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="color:#a78bfa"] { color: #6d28d9 !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="color:#f472b6"] { color: #be185d !important; }
+  /* pads: screen blend washes out on light; paint the color straight */
+  html:is([data-resolved="light"],[data-resolved="paper"]) .pad::before { mix-blend-mode: normal; opacity: .95; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .pad.playing::after,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .ob-pad.playing::after { border-color: var(--so-text); mix-blend-mode: normal; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .pad.step-on,
+  html:is([data-resolved="light"],[data-resolved="paper"]) .ob-pad.step-on { outline-color: rgba(0,0,0,.35); }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .pad.so-beat-alt { box-shadow: inset 0 0 0 100px rgba(0,0,0,.055); }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .pad.so-beat-start { border-left-color: rgba(0,0,0,.35); }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .step-dot.so-beat-alt { background: rgba(0,0,0,.18); }
+  html:is([data-resolved="light"],[data-resolved="paper"]) #pianoGrid .so-cell-alt { background: rgba(0,0,0,.045); }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .piano-cell-oos { background: rgba(0,0,0,.05); }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .hover\:bg-white\/5:hover { background-color: rgba(0,0,0,.05) !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) #pianoKeys .bg-zinc-900 { background-color: #fffdf7 !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) #pianoKeys .piano-key.black span { color: #d4d4d8 !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .fader { background: linear-gradient(to top, var(--so-active), var(--so-control)) !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .fader::-webkit-slider-thumb { background: #fff; border: 1px solid var(--so-border2); }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .so-kit-pad { border-color: rgba(0,0,0,.18) !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) canvas.dj-wave { background-color: #09090b !important; }
+  html[data-resolved="paper"] .bg-white { background-color: var(--so-panel) !important; }
+
+  /* ---- shader palettes: translucent panels over the animated bg ---- */
+  html:is([data-resolved="trippy"],[data-resolved="neon"]) header,
+  html:is([data-resolved="trippy"],[data-resolved="neon"]) #soRouteStrip { backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px); }
+  html:is([data-resolved="trippy"],[data-resolved="neon"]) .bg-zinc-950,
+  html:is([data-resolved="trippy"],[data-resolved="neon"]) [class~="bg-zinc-950/70"],
+  html:is([data-resolved="trippy"],[data-resolved="neon"]) [class~="bg-zinc-950/90"] { backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+  html[data-resolved="neon"] .tab-btn.active,
+  html[data-resolved="neon"] .so-group-btn[aria-pressed="true"] { box-shadow: 0 0 12px rgba(34,211,238,.45), inset 0 0 8px rgba(34,211,238,.25); }
+  html[data-resolved="neon"] .pad.active { box-shadow: 0 0 0 1px currentColor inset, 0 0 14px currentColor, 0 0 28px color-mix(in srgb, currentColor 45%, transparent); }
+  html[data-resolved="trippy"] .pad.active { box-shadow: 0 0 0 1px currentColor inset, 0 0 14px currentColor, 0 0 30px color-mix(in srgb, currentColor 50%, transparent); }
+
+  /* sheets/popovers whose inline style gets reserialized to rgb() when
+     JS touches it (Settings open() sets border-radius), plus rgb()
+     variants of the inline colors above */
+  html:not([data-resolved="dark"]) [id$="Overlay"] > div[role="dialog"],
+  html:not([data-resolved="dark"]) #soToolsDrawer > div[role="dialog"],
+  html:not([data-resolved="dark"]) #soTmPop {
+    background-color: var(--so-panel) !important; border-color: var(--so-border) !important; color: var(--so-text);
+  }
+  html:not([data-resolved="dark"]) [style*="background: rgb(9, 9, 11)"]:not(canvas) { background-color: var(--so-panel) !important; }
+  html:not([data-resolved="dark"]) [style*="background: rgb(24, 24, 27)"]:not(canvas) { background-color: var(--so-control) !important; }
+  html:not([data-resolved="dark"]) [style*="background: rgb(39, 39, 42)"]:not(canvas) { background-color: var(--so-active) !important; }
+  html:not([data-resolved="dark"]) [style*="color: rgb(212, 212, 216)"],
+  html:not([data-resolved="dark"]) [style*="color: rgb(228, 228, 231)"] { color: var(--so-text) !important; }
+  html:not([data-resolved="dark"]) [style*="color: rgb(161, 161, 170)"] { color: var(--so-muted) !important; }
+  html:not([data-resolved="dark"]) [style*="color: rgb(113, 113, 122)"] { color: var(--so-faint) !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="color: rgb(255, 255, 255)"] { color: var(--so-text) !important; }
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="background: rgb(5, 150, 105)"],
+  html:is([data-resolved="light"],[data-resolved="paper"]) [style*="background: rgb(220, 38, 38)"] { color: #fff !important; }
+  /* state styles the surface mapping would otherwise flatten */
+  html:not([data-resolved="dark"]) .so-tool-btn.so-on { background: #065f46 !important; color: #ecfdf5 !important; border-color: #10b981 !important; }
+  html:not([data-resolved="dark"]) .plugin-slot.filled { background: linear-gradient(135deg, #0e7490, #155e75) !important; color: #ecfeff !important; }
+  html:not([data-resolved="dark"]) .step.active { background: linear-gradient(180deg, #22d3ee, #0891b2) !important; }
+  html:not([data-resolved="dark"]) .inline-plugin-btn {
+    background: var(--so-control); color: var(--so-muted); border: 1px solid var(--so-border);
+    border-radius: 6px; font-size: 10px; font-weight: 700; padding: 2px 7px; margin-top: 3px; min-height: 24px;
+  }
+  html:is([data-resolved="light"],[data-resolved="paper"]) .so-tm-badge { color: #92400e !important; }
+
+  /* ---- theme picker sheet ---- */
+  #soThemeOverlay { position: fixed; inset: 0; z-index: 130; background: rgba(0,0,0,.55);
+    display: none; align-items: flex-end; justify-content: center; }
+  #soThemeOverlay.open { display: flex; }
+  #soThemeSheet { width: 100%; max-width: 560px; max-height: 92dvh; overflow-y: auto;
+    border-radius: 20px 20px 0 0; padding: 14px 16px calc(20px + env(safe-area-inset-bottom));
+    background: #09090b; color: #fafafa; border: 1px solid #27272a; border-bottom: none; }
+  html:not([data-resolved="dark"]) #soThemeSheet { background: var(--so-panel); color: var(--so-text); border-color: var(--so-border); }
+  html:is([data-resolved="trippy"],[data-resolved="neon"]) #soThemeSheet { backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px); }
+  @media (min-width: 641px) {
+    #soThemeOverlay { align-items: center; }
+    #soThemeSheet { border-radius: 20px; border-bottom: 1px solid #27272a; }
+    html:not([data-resolved="dark"]) #soThemeSheet { border-bottom-color: var(--so-border); }
+  }
+  .so-theme-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  @media (min-width: 641px) { .so-theme-grid { grid-template-columns: 1fr 1fr 1fr; } }
+  .so-theme-card { min-height: 92px; border-radius: 16px; padding: 10px; text-align: left; cursor: pointer;
+    background: rgba(127,127,140,.12); border: 2px solid rgba(127,127,140,.35); color: inherit;
+    display: flex; flex-direction: column; gap: 8px; font-size: 14px; font-weight: 700; }
+  .so-theme-card[aria-pressed="true"] { border-color: #10b981; box-shadow: 0 0 0 2px rgba(16,185,129,.35); }
+  .so-theme-card .so-theme-check { visibility: hidden; }
+  .so-theme-card[aria-pressed="true"] .so-theme-check { visibility: visible; }
+  .so-theme-swatch { height: 42px; border-radius: 10px; border: 1px solid rgba(127,127,140,.4); overflow: hidden; position: relative; flex: none; }
+  .so-theme-swatch[data-mode="system"] { background: linear-gradient(90deg, #f4f4f5 50%, #09090b 50%); }
+  .so-theme-swatch[data-mode="dark"] { background: linear-gradient(180deg, #18181b 34%, #050507 34%); }
+  .so-theme-swatch[data-mode="light"] { background: linear-gradient(180deg, #ffffff 34%, #ececef 34%); }
+  .so-theme-swatch[data-mode="paper"] { background: linear-gradient(180deg, #fbf3e0 34%, #efe3cb 34%); }
+  .so-theme-swatch[data-mode="trippy"] { background: conic-gradient(from 20deg, #f43f5e, #f59e0b, #84cc16, #06b6d4, #8b5cf6, #ec4899, #f43f5e); }
+  .so-theme-swatch[data-mode="neon"] { background:
+    repeating-linear-gradient(0deg, transparent 0 9px, rgba(34,211,238,.55) 9px 10px),
+    repeating-linear-gradient(90deg, transparent 0 13px, rgba(217,70,239,.5) 13px 14px),
+    linear-gradient(180deg, #0b0630, #1b0533); }
+  .so-theme-row { display: flex; align-items: center; gap: 6px; }
+  .so-theme-row .so-theme-name { flex: 1; }
+  #soThemeClose, #soThemeDone { min-width: 48px; min-height: 48px; border-radius: 12px; cursor: pointer;
+    background: rgba(127,127,140,.16); color: inherit; border: 1px solid rgba(127,127,140,.4); font-size: 15px; font-weight: 700; }
+  #soThemeDone { width: 100%; margin-top: 12px; background: #059669; border-color: #059669; color: #fff; }
 </style>
 <script>
 /* App feel guards: no long-press menu/magnifier, page pinch zoom, or
@@ -445,16 +784,272 @@ let projectClips = {}; // key: clipId, val: { type:'seq'|'piano', data: patternD
 let arrangement = []; // array of { id: unique, clipId, trackId, startStep, length }
 let midiAccess = null;
 
-// Theme
-const themeToggle = $('#themeToggle');
-const themeIcon = $('#themeIcon');
-function setTheme(dark) {
-  document.documentElement.classList.toggle('dark', dark);
-  localStorage.bf7_theme = dark ? 'dark' : 'light';
-  themeIcon.innerHTML = dark ? '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>' : '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>';
+/* ================= Visual modes =================
+   System / Dark / Light / Paper / Trippy / Neon. The picker opens
+   from Tools > Theme (#themeToggle, moved into the drawer by
+   soBuildOrganize, which also closes the drawer on tap — the picker
+   sheet sits above the drawer, so it opens reliably either way).
+   Trippy + Neon share one WebGL canvas behind the UI. */
+const SO_THEME_MODES = [
+  { id: 'system', name: 'System' },
+  { id: 'dark',   name: 'Dark' },
+  { id: 'light',  name: 'Light' },
+  { id: 'paper',  name: 'Paper' },
+  { id: 'trippy', name: 'Trippy' },
+  { id: 'neon',   name: 'Neon' },
+];
+const SO_THEME_META = { dark: '#050507', light: '#ececef', paper: '#efe3cb', trippy: '#160a2e', neon: '#050818' };
+let soThemeMode = document.documentElement.dataset.theme || 'system';
+const soThemeMq = window.matchMedia('(prefers-color-scheme: light)');
+const soReducedMq = window.matchMedia('(prefers-reduced-motion: reduce)');
+function soThemeResolved(mode) {
+  return mode === 'system' ? (soThemeMq.matches ? 'light' : 'dark') : mode;
 }
-setTheme(localStorage.bf7_theme !== 'light');
-themeToggle.onclick = () => setTheme(!document.documentElement.classList.contains('dark'));
+function soThemeApply() {
+  const resolved = soThemeResolved(soThemeMode);
+  const root = document.documentElement;
+  root.dataset.theme = soThemeMode;
+  root.dataset.resolved = resolved;
+  root.classList.toggle('dark', resolved !== 'light' && resolved !== 'paper');
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', SO_THEME_META[resolved]);
+  soThemeSyncLabel();
+  soThemeSyncCards();
+  soShaderSync();
+}
+function soThemeSet(mode) {
+  if (!SO_THEME_MODES.some(m => m.id === mode)) return;
+  soThemeMode = mode;
+  try { localStorage.setItem('bf7_theme', mode); } catch (e) {}
+  soThemeApply();
+}
+function soThemeName() {
+  const m = SO_THEME_MODES.find(m => m.id === soThemeMode);
+  return m ? m.name : 'System';
+}
+/* Drawer label reads "Theme: Trippy". moveIn() in sounding-out.js
+   rewrites the button text to "Theme" when it moves it into the
+   Tools drawer (after this script runs), so watch for that and
+   re-apply the full label. Before the move the button is the small
+   header icon and keeps its icon. */
+function soThemeSyncLabel() {
+  const btn = document.getElementById('themeToggle');
+  if (!btn) return;
+  btn.title = 'Theme: ' + soThemeName();
+  btn.setAttribute('aria-label', 'Theme: ' + soThemeName());
+  if (btn.classList.contains('so-drawer-btn')) {
+    const label = 'Theme: ' + soThemeName();
+    if (btn.textContent !== label) btn.textContent = label;
+  }
+}
+(function soThemeWatchLabel() {
+  const btn = document.getElementById('themeToggle');
+  if (!btn || !window.MutationObserver) return;
+  new MutationObserver(soThemeSyncLabel).observe(btn, { childList: true, characterData: true, subtree: true, attributes: true, attributeFilter: ['class'] });
+})();
+
+/* ---- picker sheet ---- */
+const soThemeOverlay = document.createElement('div');
+soThemeOverlay.id = 'soThemeOverlay';
+soThemeOverlay.innerHTML =
+  '<div id="soThemeSheet" role="dialog" aria-label="Theme">' +
+    '<div style="display:flex;align-items:center;gap:8px;margin-bottom:12px">' +
+      '<div style="font-size:17px;font-weight:700;flex:1">Theme</div>' +
+      '<button id="soThemeClose" aria-label="Close theme picker">✕</button>' +
+    '</div>' +
+    '<div class="so-theme-grid">' +
+      SO_THEME_MODES.map(m =>
+        '<button class="so-theme-card" data-so-theme="' + m.id + '" aria-pressed="false">' +
+          '<span class="so-theme-swatch" data-mode="' + m.id + '"></span>' +
+          '<span class="so-theme-row"><span class="so-theme-name">' + m.name + '</span>' +
+          '<svg class="so-theme-check" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg></span>' +
+        '</button>').join('') +
+    '</div>' +
+    '<button id="soThemeDone">Done</button>' +
+  '</div>';
+document.body.appendChild(soThemeOverlay);
+function soThemeSyncCards() {
+  soThemeOverlay.querySelectorAll('[data-so-theme]').forEach(card => {
+    card.setAttribute('aria-pressed', String(card.dataset.soTheme === soThemeMode));
+  });
+}
+function soThemeOpenPicker() { soThemeSyncCards(); soThemeOverlay.classList.add('open'); }
+function soThemeClosePicker() { soThemeOverlay.classList.remove('open'); }
+soThemeOverlay.querySelectorAll('[data-so-theme]').forEach(card => {
+  card.onclick = () => soThemeSet(card.dataset.soTheme); // sheet stays open to preview
+});
+soThemeOverlay.querySelector('#soThemeClose').onclick = soThemeClosePicker;
+soThemeOverlay.querySelector('#soThemeDone').onclick = soThemeClosePicker;
+soThemeOverlay.addEventListener('click', e => { if (e.target === soThemeOverlay) soThemeClosePicker(); });
+document.addEventListener('keydown', e => { if (e.key === 'Escape') soThemeClosePicker(); });
+document.getElementById('themeToggle').onclick = soThemeOpenPicker;
+
+/* System follows the OS live */
+if (soThemeMq.addEventListener) soThemeMq.addEventListener('change', () => {
+  if (soThemeMode === 'system') soThemeApply();
+});
+if (soReducedMq.addEventListener) soReducedMq.addEventListener('change', soShaderSync);
+
+/* ---- shader background (Trippy plasma / Neon grid) ---- */
+const soShaderCanvas = document.createElement('canvas');
+soShaderCanvas.id = 'soShaderBg';
+soShaderCanvas.setAttribute('aria-hidden', 'true');
+document.body.insertBefore(soShaderCanvas, document.body.firstChild);
+let soGl = null, soGlPrograms = {}, soGlRaf = 0, soGlFailed = false, soGlStart = 0;
+const SO_FRAG = {
+  trippy: [
+    'precision highp float;',
+    'uniform float uTime; uniform vec2 uRes;',
+    'vec3 pal(float t){ return 0.5 + 0.5 * cos(6.28318 * (t + vec3(0.0, 0.33, 0.67))); }',
+    'void main(){',
+    '  vec2 uv = (gl_FragCoord.xy * 2.0 - uRes) / min(uRes.x, uRes.y);',
+    '  float r = length(uv);',
+    '  float a = atan(uv.y, uv.x);',
+    '  float seg = 6.28318 / 8.0;',
+    '  a = abs(mod(a + uTime * 0.05, seg) - seg * 0.5);',
+    '  vec2 p = r * vec2(cos(a), sin(a));',
+    '  float v = sin(p.x * 3.0 + uTime * 0.7)',
+    '          + sin(p.y * 3.0 - uTime * 0.6)',
+    '          + sin((p.x + p.y) * 2.2 + uTime * 0.45)',
+    '          + sin(r * 4.5 - uTime * 0.9);',
+    '  vec3 col = pal(v * 0.16 + uTime * 0.025);',
+    '  col = mix(col, pal(v * 0.16 + 0.5), 0.35 * smoothstep(0.2, 1.4, r));',
+    '  col *= 0.82 - 0.25 * smoothstep(0.6, 1.9, r);',
+    '  gl_FragColor = vec4(col, 1.0);',
+    '}',
+  ].join('\n'),
+  neon: [
+    '#extension GL_OES_standard_derivatives : enable',
+    'precision highp float;',
+    'uniform float uTime; uniform vec2 uRes;',
+    'float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }',
+    'void main(){',
+    '  vec2 uv = (gl_FragCoord.xy * 2.0 - uRes) / uRes.y;',
+    '  float horizon = -0.08;',
+    '  vec3 col = mix(vec3(0.02, 0.01, 0.10), vec3(0.10, 0.02, 0.28), smoothstep(-1.0, 1.2, uv.y));',
+    '  /* aurora bands */',
+    '  float aur = sin(uv.x * 2.4 + uTime * 0.35 + sin(uv.y * 3.0 - uTime * 0.2) * 1.2);',
+    '  float band = smoothstep(0.55, 1.0, aur) * smoothstep(0.05, 0.55, uv.y) * (1.0 - smoothstep(0.7, 1.15, uv.y));',
+    '  col += band * mix(vec3(0.0, 0.75, 0.65), vec3(0.55, 0.2, 0.95), 0.5 + 0.5 * sin(uTime * 0.22 + uv.x));',
+    '  /* stars */',
+    '  vec2 sp = floor(gl_FragCoord.xy / 3.0);',
+    '  float star = step(0.997, hash(sp)) * smoothstep(horizon, 0.4, uv.y);',
+    '  col += star * (0.5 + 0.5 * sin(uTime * 2.0 + hash(sp + 7.0) * 40.0));',
+    '  /* sun with scanline cuts */',
+    '  vec2 sunC = vec2(0.0, 0.42);',
+    '  float sd = length(uv - sunC);',
+    '  float sun = smoothstep(0.25, 0.238, sd);',
+    '  float cuts = step(0.45, fract((uv.y - sunC.y) * 14.0 - uTime * 0.25)) * step(uv.y, sunC.y);',
+    '  vec3 sunCol = mix(vec3(1.0, 0.25, 0.55), vec3(1.0, 0.75, 0.2), smoothstep(-0.05, 0.62, uv.y));',
+    '  col = mix(col, sunCol, sun * (1.0 - cuts * 0.85));',
+    '  col += vec3(0.9, 0.2, 0.6) * 0.2 * exp(-sd * 2.6);',
+    '  /* perspective grid floor */',
+    '  if (uv.y < horizon) {',
+    '    float depth = 0.32 / max(horizon - uv.y, 0.001);',
+    '    vec2 g = vec2(uv.x * depth, depth + uTime * 1.4);',
+    '    vec2 lines = abs(fract(g) - 0.5);',
+    '    float lw = fwidth(g.x) + fwidth(g.y);',
+    '    float grid = smoothstep(0.5, 0.5 - lw * 1.6, max(lines.x, lines.y));',
+    '    float fade = (1.0 - exp(-depth * 0.45)) * 0.85;',
+    '    vec3 gridCol = mix(vec3(0.1, 0.85, 1.0), vec3(0.95, 0.2, 0.9), clamp(abs(uv.x) * 0.7, 0.0, 1.0));',
+    '    col = mix(vec3(0.015, 0.005, 0.06), col, 0.25);',
+    '    col += gridCol * grid * fade * 0.6;',
+    '    col += vec3(0.9, 0.25, 0.7) * exp(-abs(uv.y - horizon) * 26.0) * 0.8;',
+    '  }',
+    '  col *= 0.85;',
+    '  gl_FragColor = vec4(col, 1.0);',
+    '}',
+  ].join('\n'),
+};
+function soShaderInit() {
+  if (soGl || soGlFailed) return !!soGl;
+  try {
+    soGl = soShaderCanvas.getContext('webgl', { antialias: false, depth: false, stencil: false, powerPreference: 'low-power' })
+        || soShaderCanvas.getContext('experimental-webgl');
+  } catch (e) { soGl = null; }
+  if (soGl) soGl.getExtension('OES_standard_derivatives');
+  if (!soGl) { soGlFailed = true; soShaderCanvas.style.display = 'none'; return false; }
+  const vsSrc = 'attribute vec2 p; void main(){ gl_Position = vec4(p, 0.0, 1.0); }';
+  const compile = (type, src) => {
+    const sh = soGl.createShader(type);
+    soGl.shaderSource(sh, src); soGl.compileShader(sh);
+    return soGl.getShaderParameter(sh, soGl.COMPILE_STATUS) ? sh : null;
+  };
+  const vs = compile(soGl.VERTEX_SHADER, vsSrc);
+  for (const name of Object.keys(SO_FRAG)) {
+    const fs = compile(soGl.FRAGMENT_SHADER, SO_FRAG[name]);
+    if (!vs || !fs) continue;
+    const prog = soGl.createProgram();
+    soGl.attachShader(prog, vs); soGl.attachShader(prog, fs); soGl.linkProgram(prog);
+    if (soGl.getProgramParameter(prog, soGl.LINK_STATUS)) {
+      soGlPrograms[name] = {
+        prog,
+        uTime: soGl.getUniformLocation(prog, 'uTime'),
+        uRes: soGl.getUniformLocation(prog, 'uRes'),
+        aPos: soGl.getAttribLocation(prog, 'p'),
+      };
+    }
+  }
+  if (!Object.keys(soGlPrograms).length) { soGlFailed = true; soShaderCanvas.style.display = 'none'; return false; }
+  const buf = soGl.createBuffer();
+  soGl.bindBuffer(soGl.ARRAY_BUFFER, buf);
+  soGl.bufferData(soGl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), soGl.STATIC_DRAW);
+  soShaderResize();
+  return true;
+}
+function soShaderResize() {
+  if (!soGl) return;
+  const scale = Math.min(window.devicePixelRatio || 1, 1.25);
+  let w = Math.round(window.innerWidth * scale), h = Math.round(window.innerHeight * scale);
+  const cap = 1440;
+  if (w > cap) { h = Math.round(h * cap / w); w = cap; }
+  if (soShaderCanvas.width !== w || soShaderCanvas.height !== h) {
+    soShaderCanvas.width = w; soShaderCanvas.height = h;
+    soGl.viewport(0, 0, w, h);
+  }
+}
+function soShaderDraw(tSec) {
+  const resolved = soThemeResolved(soThemeMode);
+  const entry = soGlPrograms[resolved];
+  if (!entry) return;
+  soGl.useProgram(entry.prog);
+  soGl.enableVertexAttribArray(entry.aPos);
+  soGl.vertexAttribPointer(entry.aPos, 2, soGl.FLOAT, false, 0, 0);
+  soGl.uniform1f(entry.uTime, tSec);
+  soGl.uniform2f(entry.uRes, soShaderCanvas.width, soShaderCanvas.height);
+  soGl.drawArrays(soGl.TRIANGLES, 0, 3);
+}
+function soShaderFrame(now) {
+  soGlRaf = 0;
+  if (!soShaderWanted()) return;
+  if (!soGlStart) soGlStart = now;
+  soShaderResize();
+  soShaderDraw((now - soGlStart) / 1000);
+  soGlRaf = requestAnimationFrame(soShaderFrame);
+}
+function soShaderWanted() {
+  const resolved = soThemeResolved(soThemeMode);
+  return (resolved === 'trippy' || resolved === 'neon') && !document.hidden;
+}
+function soShaderSync() {
+  const resolved = soThemeResolved(soThemeMode);
+  if (resolved !== 'trippy' && resolved !== 'neon') {
+    if (soGlRaf) { cancelAnimationFrame(soGlRaf); soGlRaf = 0; }
+    return;
+  }
+  if (!soShaderInit()) return; // CSS gradient fallback stays visible
+  soShaderResize();
+  if (soReducedMq.matches || document.hidden) {
+    if (soGlRaf) { cancelAnimationFrame(soGlRaf); soGlRaf = 0; }
+    soShaderDraw(12.3); // one static frame
+    return;
+  }
+  if (!soGlRaf) soGlRaf = requestAnimationFrame(soShaderFrame);
+}
+document.addEventListener('visibilitychange', soShaderSync);
+window.addEventListener('resize', () => { if (soShaderWanted() && soReducedMq.matches) { soShaderResize(); soShaderDraw(12.3); } });
+window.soTheme = { get: () => soThemeMode, set: soThemeSet, resolved: () => soThemeResolved(soThemeMode), openPicker: soThemeOpenPicker };
+soThemeApply();
 
 /* ================= IndexedDB Setup ================= */
 const dbPromise = new Promise((resolve, reject) => {
