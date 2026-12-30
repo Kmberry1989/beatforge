@@ -1113,7 +1113,7 @@ function soScopeLoop() {
   const W = cv.width, H = cv.height;
   if (!soScopeAnalyser) {
     ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
-    ctx.fillStyle = '#52525b'; ctx.font = '11px sans-serif'; ctx.fillText('Start audio to see the master bus', 10, 20);
+    ctx.fillStyle = '#b0b0bc'; ctx.font = '11px sans-serif'; ctx.fillText('Start audio to see the master bus', 10, 20);
     return;
   }
   if (soScopeMode === 'wave') {
@@ -4793,10 +4793,10 @@ function soFretDraw() {
     }
     x.strokeStyle = '#3f3f46'; x.lineWidth = (g.pos === 1 && r === 0) ? 5 : 2;
     x.beginPath(); x.moveTo(6, yTop + g.rowH); x.lineTo(g.neckW - 6, yTop + g.rowH); x.stroke();
-    x.fillStyle = '#71717a'; x.font = '13px monospace'; x.textAlign = 'center';
+    x.fillStyle = '#b0b0bc'; x.font = '13px monospace'; x.textAlign = 'center';
     x.fillText(String(fret), g.neckW + g.railW / 2, yMid + 4);
   }
-  x.fillStyle = '#52525b'; x.font = '11px monospace';
+  x.fillStyle = '#b0b0bc'; x.font = '11px monospace';
   x.fillText('↕', g.neckW + g.railW / 2, 14);
   // capo bar
   if (soFret.capo >= g.pos && soFret.capo < g.pos + g.win) {
@@ -6759,7 +6759,7 @@ function soVbWaveRefresh() {
   }
   g.fillStyle = '#27272a'; g.fillRect(0, h / 2, w, 1);
   if (!src.buf) {
-    g.fillStyle = '#52525b';
+    g.fillStyle = '#b0b0bc';
     g.font = Math.round(12 * dpr) + 'px sans-serif';
     g.textAlign = 'center';
     g.fillText('Record a take to see its waveform', w / 2, h / 2 - 6 * dpr);
@@ -13418,24 +13418,133 @@ SO.settings = { open: () => { const o = $('#soSettingsOverlay'); if (o) { o.styl
    working. Below the header, the song route is always visible:
    patterns -> sections (Calm/Build/Chorus) -> song, with times,
    playback highlight, tap-to-jump, and save-pattern-here. */
-const SO_GROUPS = [
-  { id: 'song', label: 'Song', tabs: ['project'] },
-  { id: 'create', label: 'Create', tabs: ['seq', 'piano', 'kit', 'fret'] },
+/* Layouts (Dec 30, 2026): first-run selection, all five kept so
+   Kyle can see what works best. Every layout contains each of the
+   13 tabs exactly once; group labels/order/landing differ.
+   A Current:  Song[project] Create[seq,piano,kit,fret]
+     Record[tracks,vocal] Perform[play,band,dj] Mix[mixer,plugins]
+     Share[jam], lands Sequencer.
+   B Workflow: Start[project] Beat[seq,kit] Tune[piano,fret,play,band]
+     Record[tracks,vocal] Mix[mixer,plugins] Share[dj,jam],
+     lands Sequencer. (Start holds the project/song timeline; the
+     route strip keeps sections visible in every layout.)
+   C Workflow + producer presets: same groups as B, preset reorders
+     groups, picks the landing tab, dims tucked-away groups.
+   D Classic DAW: Browser[project] Arrange[seq,piano]
+     Instruments[kit,fret,play,band] Record[tracks,vocal] DJ[dj]
+     Mix[mixer,plugins] Share[jam], lands Project.
+   E Instrument-first: Kit[kit,seq] Keys[piano,play,band]
+     Fretboard[fret] Voice[vocal,tracks] DJ[dj] Song[project]
+     Mix[mixer,plugins] Share[jam], lands Kit. */
+const SO_WORKFLOW_GROUPS = [
+  { id: 'start', label: 'Start', tabs: ['project'] },
+  { id: 'beat', label: 'Beat', tabs: ['seq', 'kit'] },
+  { id: 'tune', label: 'Tune', tabs: ['piano', 'fret', 'play', 'band'] },
   { id: 'record', label: 'Record', tabs: ['tracks', 'vocal'] },
-  { id: 'perform', label: 'Perform', tabs: ['play', 'band', 'dj'] },
   { id: 'mix', label: 'Mix', tabs: ['mixer', 'plugins'] },
-  { id: 'share', label: 'Share', tabs: ['jam'] },
+  { id: 'share', label: 'Share', tabs: ['dj', 'jam'] },
 ];
-function soGroupOf(tab) {
-  const g = SO_GROUPS.find(x => x.tabs.includes(tab));
-  return g ? g.id : 'create';
+const SO_LAYOUTS = [
+  { id: 'a', name: 'Current', tag: 'A',
+    desc: 'Song, Create, Record, Perform, Mix, Share. The layout you know.',
+    land: 'seq',
+    groups: [
+      { id: 'song', label: 'Song', tabs: ['project'] },
+      { id: 'create', label: 'Create', tabs: ['seq', 'piano', 'kit', 'fret'] },
+      { id: 'record', label: 'Record', tabs: ['tracks', 'vocal'] },
+      { id: 'perform', label: 'Perform', tabs: ['play', 'band', 'dj'] },
+      { id: 'mix', label: 'Mix', tabs: ['mixer', 'plugins'] },
+      { id: 'share', label: 'Share', tabs: ['jam'] },
+    ] },
+  { id: 'b', name: 'Workflow', tag: 'B',
+    desc: 'Start to Share, left to right as a song gets made.',
+    land: 'seq', groups: SO_WORKFLOW_GROUPS },
+  { id: 'c', name: 'Workflow + presets', tag: 'C', rec: true,
+    desc: 'Workflow order, tuned for the kind of producer you are today.',
+    land: 'seq', groups: SO_WORKFLOW_GROUPS },
+  { id: 'd', name: 'Classic DAW', tag: 'D',
+    desc: 'Browser and Arrange first, Mixer near the end. Desktop DAW feel.',
+    land: 'project',
+    groups: [
+      { id: 'browser', label: 'Browser', tabs: ['project'] },
+      { id: 'arrange', label: 'Arrange', tabs: ['seq', 'piano'] },
+      { id: 'instruments', label: 'Instruments', tabs: ['kit', 'fret', 'play', 'band'] },
+      { id: 'record', label: 'Record', tabs: ['tracks', 'vocal'] },
+      { id: 'dj', label: 'DJ', tabs: ['dj'] },
+      { id: 'mix', label: 'Mix', tabs: ['mixer', 'plugins'] },
+      { id: 'share', label: 'Share', tabs: ['jam'] },
+    ] },
+  { id: 'e', name: 'Instrument-first', tag: 'E',
+    desc: 'Kit, Keys, Fretboard, Voice and DJ up front. Play first, edit later.',
+    land: 'kit',
+    groups: [
+      { id: 'kit', label: 'Kit', tabs: ['kit', 'seq'] },
+      { id: 'keys', label: 'Keys', tabs: ['piano', 'play', 'band'] },
+      { id: 'fretboard', label: 'Fretboard', tabs: ['fret'] },
+      { id: 'voice', label: 'Voice', tabs: ['vocal', 'tracks'] },
+      { id: 'dj', label: 'DJ', tabs: ['dj'] },
+      { id: 'song', label: 'Song', tabs: ['project'] },
+      { id: 'mix', label: 'Mix', tabs: ['mixer', 'plugins'] },
+      { id: 'share', label: 'Share', tabs: ['jam'] },
+    ] },
+];
+const SO_PRESETS = [
+  { id: 'beatmaker', name: 'Beatmaker', land: 'seq',
+    order: ['beat', 'tune', 'mix', 'start', 'record', 'share'], dim: ['record'] },
+  { id: 'songwriter', name: 'Songwriter', land: 'fret',
+    order: ['tune', 'record', 'start', 'beat', 'mix', 'share'], dim: ['share'] },
+  { id: 'vocalist', name: 'Vocalist', land: 'vocal',
+    order: ['record', 'tune', 'mix', 'start', 'beat', 'share'], dim: ['beat'] },
+  { id: 'live-dj', name: 'Live / DJ', land: 'dj',
+    order: ['share', 'beat', 'tune', 'record', 'start', 'mix'], dim: ['start'] },
+  { id: 'beginner', name: 'Beginner', land: 'play',
+    order: ['tune', 'beat', 'start', 'record', 'mix', 'share'], dim: ['mix', 'share'] },
+  { id: 'full-studio', name: 'Full Studio', land: 'seq',
+    order: ['start', 'beat', 'tune', 'record', 'mix', 'share'], dim: [] },
+];
+function soLayoutById(id) { return SO_LAYOUTS.find(l => l.id === id) || SO_LAYOUTS[0]; }
+function soPresetById(id) { return SO_PRESETS.find(p => p.id === id) || SO_PRESETS[5]; }
+/* Groups in display order for a layout (+preset for C), each with
+   a dim flag for tucked-away preset groups. */
+function soLayoutGroups(layoutId, presetId) {
+  const layout = soLayoutById(layoutId);
+  if (layout.id !== 'c') return layout.groups.map(g => ({ ...g, dim: false }));
+  const preset = soPresetById(presetId);
+  const byId = {};
+  layout.groups.forEach(g => { byId[g.id] = g; });
+  return preset.order.filter(id => byId[id])
+    .map(id => ({ ...byId[id], dim: preset.dim.includes(id) }));
 }
-let soActiveGroup = 'create';
+function soLayoutLandTab(layoutId, presetId) {
+  return layoutId === 'c' ? soPresetById(presetId).land : soLayoutById(layoutId).land;
+}
+function soLayoutName(layoutId, presetId) {
+  const l = soLayoutById(layoutId);
+  return layoutId === 'c' ? l.name + ' · ' + soPresetById(presetId).name : l.name;
+}
+/* Saved choice; none yet = first run (nav defaults to A behind it). */
+let soLayoutChoice = null;
+try {
+  const savedChoice = JSON.parse(localStorage.getItem('so-layout-choice') || 'null');
+  if (savedChoice && SO_LAYOUTS.some(l => l.id === savedChoice.layout)) {
+    soLayoutChoice = { layout: savedChoice.layout,
+      preset: SO_PRESETS.some(p => p.id === savedChoice.preset) ? savedChoice.preset : 'full-studio' };
+  }
+} catch (e) {}
+let soCurLayout = soLayoutChoice ? soLayoutChoice.layout : 'a';
+let soCurPreset = soLayoutChoice ? soLayoutChoice.preset : 'full-studio';
+function soCurGroups() { return soLayoutGroups(soCurLayout, soCurPreset); }
+const SO_GROUPS = SO_LAYOUTS[0].groups; // legacy export shape
+function soGroupOf(tab) {
+  const g = soCurGroups().find(x => x.tabs.includes(tab));
+  return g ? g.id : soCurGroups()[0].id;
+}
+let soActiveGroup = soGroupOf('seq');
 let soRouteExpanded = false;
 
 function soOrganizeRefresh() {
   const hidden = new Set((soSettings.layout && soSettings.layout.hidden) || []);
-  SO_GROUPS.forEach(g => {
+  soCurGroups().forEach(g => {
     const gb = document.querySelector('[data-so-group="' + g.id + '"]');
     const sub = document.querySelector('[data-so-subnav-for="' + g.id + '"]');
     const anyVisible = g.tabs.some(t => !hidden.has(t) &&
@@ -13446,6 +13555,8 @@ function soOrganizeRefresh() {
       gb.setAttribute('aria-pressed', String(on));
       gb.style.background = on ? '#27272a' : 'transparent';
       gb.style.color = on ? '#fff' : '#a1a1aa';
+      gb.style.opacity = g.dim && !on ? '.5' : '';
+      gb.classList.toggle('so-group-dim', !!g.dim);
     }
     if (sub) sub.style.display = (g.id === soActiveGroup && anyVisible) ? 'flex' : 'none';
   });
@@ -13552,6 +13663,7 @@ function soRouteSavePatternHere() {
   toast('Pattern saved into ' + SECTIONS[i].name);
 }
 
+let soRenderNav = null;
 function soBuildOrganize() {
   if ($('#soGroupNav')) return;
   const header = document.querySelector('header');
@@ -13559,7 +13671,8 @@ function soBuildOrganize() {
   if (!header || !nav) return;
   const style = document.createElement('style');
   style.textContent =
-    '.so-group-btn{flex:1;min-height:40px;border-radius:10px;font-size:13px;font-weight:700;border:1px solid transparent;background:transparent;color:#a1a1aa}' +
+    '#soGroupScroll{display:flex;gap:4px;overflow-x:auto;flex:1;min-width:0;scrollbar-width:none}#soGroupScroll::-webkit-scrollbar{display:none}' +
+    '.so-group-btn{flex:1 0 auto;min-height:40px;padding:0 10px;white-space:nowrap;border-radius:10px;font-size:13px;font-weight:700;border:1px solid transparent;background:transparent;color:#a1a1aa}' +
     '.so-subnav{display:none;align-items:center;gap:4px;overflow-x:auto;scrollbar-width:none;min-width:0;flex:1;padding:2px}' +
     '.so-subnav::-webkit-scrollbar{display:none}' +
     '.so-subnav .tab-btn{flex-shrink:0;min-height:36px}' +
@@ -13580,73 +13693,108 @@ function soBuildOrganize() {
     '#soRouteStrip.so-route-expanded .so-route-chips{display:flex}' +
     '#soProjName,#soAutosaveAt,#soRouteMeta{display:none!important}' +
     '#soSubRow{flex-wrap:wrap}.so-subnav{flex:1 1 100%}' +
-    '.so-group-btn{font-size:12px;padding:0 2px}#soToolsBtn{padding:0 10px!important}' +
+    '.so-group-btn{font-size:12px;padding:0 8px}#soToolsBtn{padding:0 10px!important}' +
     'html,body{overflow-x:hidden}}';
   document.head.appendChild(style);
 
-  /* --- group row + sub-tab row --- */
+  /* --- group row + sub-tab row (rebuilds per layout) ---
+     Tab buttons, Tools button, account chip and key/save controls
+     are persistent nodes moved between sub-rows, so handlers,
+     hide/reorder/resize settings and playback state survive a
+     layout switch. */
   const row2 = nav.closest('div');
   const groupRow = document.createElement('div');
   groupRow.id = 'soGroupNav';
   groupRow.style.cssText = 'display:flex;align-items:center;gap:4px;padding:2px 8px 0';
-  groupRow.innerHTML = SO_GROUPS.map(g =>
-    '<button class="so-group-btn" data-so-group="' + g.id + '" aria-pressed="false">' +
-    g.label + '</button>').join('') +
-    '<button id="soToolsBtn" class="so-group-btn" style="flex:0 0 auto;padding:0 14px;background:#18181b;border-color:#27272a;color:#e4e4e7">Tools</button>';
   const subRow = document.createElement('div');
   subRow.id = 'soSubRow';
   subRow.style.cssText = 'display:flex;align-items:center;gap:6px;padding:2px 8px 6px';
-  SO_GROUPS.forEach(g => {
-    const sub = document.createElement('nav');
-    sub.className = 'so-subnav';
-    sub.dataset.soSubnavFor = g.id;
-    sub.setAttribute('aria-label', g.label);
-    subRow.appendChild(sub);
-  });
-  /* move original tab buttons into their group sub-rows */
+  const toolsBtn = document.createElement('button');
+  toolsBtn.id = 'soToolsBtn';
+  toolsBtn.className = 'so-group-btn';
+  toolsBtn.style.cssText = 'flex:0 0 auto;padding:0 14px;background:#18181b;border-color:#27272a;color:#e4e4e7';
+  toolsBtn.textContent = 'Tools';
+  const acct = $('#soAcctChip');
+  if (acct) acct.style.cssText = 'flex:0 0 auto;height:36px;padding:0 12px;border-radius:10px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:12px;font-weight:700';
+  const keyWrap = $('#soHeaderKey');
+  if (keyWrap) keyWrap.style.flexShrink = '0';
+  const saveBtn = $('#savePreset'), loadBtn = $('#loadPreset');
+  const nameEl = $('#soProjName'), autoEl = $('#soAutosaveAt');
+  if (saveBtn) saveBtn.style.minHeight = '36px';
+  if (loadBtn) loadBtn.style.minHeight = '36px';
+  /* tab buttons report their group under the current layout */
   soTabButtons().forEach(b => {
-    const sub = subRow.querySelector('[data-so-subnav-for="' + soGroupOf(b.dataset.tab) + '"]');
-    if (sub) sub.appendChild(b);
     b.addEventListener('click', () => {
       soActiveGroup = soGroupOf(b.dataset.tab);
       soOrganizeRefresh();
     });
   });
-  /* key/scale + project name/save/projects ride the sub row */
-  const keyWrap = $('#soHeaderKey');
-  if (keyWrap) { keyWrap.style.flexShrink = '0'; subRow.appendChild(keyWrap); }
-  const saveBtn = $('#savePreset'), loadBtn = $('#loadPreset');
-  const nameEl = $('#soProjName'), autoEl = $('#soAutosaveAt');
-  if (nameEl) subRow.appendChild(nameEl);
-  if (autoEl) subRow.appendChild(autoEl);
-  if (saveBtn) { saveBtn.style.minHeight = '36px'; subRow.appendChild(saveBtn); }
-  if (loadBtn) { loadBtn.style.minHeight = '36px'; subRow.appendChild(loadBtn); }
-  /* account chip: floating -> header group row */
-  const acct = $('#soAcctChip');
-  if (acct) {
-    acct.style.cssText = 'flex:0 0 auto;height:36px;padding:0 12px;border-radius:10px;background:#18181b;color:#d4d4d8;border:1px solid #27272a;font-size:12px;font-weight:700';
-    const shareSub = subRow.querySelector('[data-so-subnav-for="share"]');
-    if (shareSub) shareSub.appendChild(acct);
-  }
+  soRenderNav = function () {
+    const groups = soCurGroups();
+    if (!groups.some(g => g.id === soActiveGroup)) {
+      const active = soTabButtons().find(b => b.classList.contains('active'));
+      soActiveGroup = active ? soGroupOf(active.dataset.tab) : groups[0].id;
+    }
+    /* capture tab buttons before clearing rows that contain them */
+    const tabMap = {};
+    soTabButtons().forEach(b => { tabMap[b.dataset.tab] = b; });
+    groupRow.innerHTML = '';
+    const groupScroll = document.createElement('div');
+    groupScroll.id = 'soGroupScroll';
+    groupRow.appendChild(groupScroll);
+    groups.forEach(g => {
+      const gb = document.createElement('button');
+      gb.className = 'so-group-btn';
+      gb.dataset.soGroup = g.id;
+      gb.setAttribute('aria-pressed', String(g.id === soActiveGroup));
+      gb.textContent = g.label;
+      gb.onclick = () => {
+        soActiveGroup = g.id;
+        soOrganizeRefresh();
+        /* land on the group's active tab, else its first visible tab */
+        const hidden = new Set((soSettings.layout && soSettings.layout.hidden) || []);
+        const cur = g.tabs.map(t => document.querySelector('header .tab-btn[data-tab="' + t + '"]'))
+          .find(x => x && x.classList.contains('active') && !hidden.has(x.dataset.tab));
+        const first = g.tabs.map(t => document.querySelector('header .tab-btn[data-tab="' + t + '"]'))
+          .find(x => x && !hidden.has(x.dataset.tab));
+        const target = cur || first;
+        if (target && !target.classList.contains('active')) target.click();
+        soOrganizeRefresh();
+      };
+      groupScroll.appendChild(gb);
+    });
+    groupRow.appendChild(toolsBtn);
+    subRow.innerHTML = '';
+    groups.forEach(g => {
+      const sub = document.createElement('nav');
+      sub.className = 'so-subnav';
+      sub.dataset.soSubnavFor = g.id;
+      sub.setAttribute('aria-label', g.label);
+      /* layout order first; soLayoutApply then applies any saved
+         user reorder within the group */
+      g.tabs.forEach(t => {
+        if (tabMap[t]) sub.appendChild(tabMap[t]);
+      });
+      subRow.appendChild(sub);
+    });
+    /* account chip rides with Jam, wherever Jam lives */
+    if (acct) {
+      const jamSub = subRow.querySelector('[data-so-subnav-for="' + soGroupOf('jam') + '"]');
+      if (jamSub) jamSub.appendChild(acct);
+    }
+    /* key/scale + project name/save/projects ride the sub row */
+    if (keyWrap) subRow.appendChild(keyWrap);
+    if (nameEl) subRow.appendChild(nameEl);
+    if (autoEl) subRow.appendChild(autoEl);
+    if (saveBtn) subRow.appendChild(saveBtn);
+    if (loadBtn) subRow.appendChild(loadBtn);
+    soLayoutApply();
+    soOrganizeRefresh();
+  };
   header.appendChild(groupRow);
   header.appendChild(subRow);
   if (row2) row2.style.display = 'none';
-  groupRow.querySelectorAll('[data-so-group]').forEach(b => {
-    b.onclick = () => {
-      soActiveGroup = b.dataset.soGroup;
-      soOrganizeRefresh();
-      /* land on the group's active tab, else its first visible tab */
-      const g = SO_GROUPS.find(x => x.id === soActiveGroup);
-      const hidden = new Set((soSettings.layout && soSettings.layout.hidden) || []);
-      const cur = g.tabs.map(t => document.querySelector('header .tab-btn[data-tab="' + t + '"]'))
-        .find(x => x && x.classList.contains('active') && !hidden.has(x.dataset.tab));
-      const first = g.tabs.map(t => document.querySelector('header .tab-btn[data-tab="' + t + '"]'))
-        .find(x => x && !hidden.has(x.dataset.tab));
-      const target = cur || first;
-      if (target && !target.classList.contains('active')) target.click();
-      soOrganizeRefresh();
-    };
-  });
+  soRenderNav();
 
   /* --- song route strip, always visible under the nav --- */
   const strip = document.createElement('div');
@@ -13709,6 +13857,12 @@ function soBuildOrganize() {
   moveIn($('#recMicBtn'));
   moveIn($('#exportAudioBtn'));
   moveIn($('#midiBtn'), 'MIDI');
+  const layoutBtn = document.createElement('button');
+  layoutBtn.id = 'soLayoutBtn';
+  layoutBtn.className = 'so-drawer-btn';
+  layoutBtn.textContent = 'Layout: ' + soLayoutName(soCurLayout, soCurPreset);
+  layoutBtn.onclick = () => { closeDrawer(); soOpenLayoutPicker(); };
+  grid.appendChild(layoutBtn);
   moveIn($('#themeToggle'), 'Theme');
   const install = $('#installBtn');
   if (install) moveIn(install, 'Install app');
@@ -13729,6 +13883,7 @@ function soBuildOrganize() {
   /* start on the active tab's group */
   const active = document.querySelector('header .tab-btn.active[data-tab]');
   if (active) soActiveGroup = soGroupOf(active.dataset.tab);
+  soOrganizeRefresh();
   /* blank-start boot never rendered the drum grid (only project
      restore / preset load did); render it if empty */
   if (!document.querySelector('#sequencer .pad') &&
@@ -13736,11 +13891,221 @@ function soBuildOrganize() {
   soLayoutApply();
   soOrganizeRefresh();
 }
-SO.organize = { groups: SO_GROUPS, groupOf: soGroupOf,
+SO.organize = { groups: () => soCurGroups(), groupOf: soGroupOf,
   activeGroup: () => soActiveGroup, refresh: soOrganizeRefresh,
+  renderNav: () => { if (soRenderNav) soRenderNav(); },
   route: { render: soRouteRender, jump: soRouteJump,
     savePatternHere: soRouteSavePatternHere, clipsIn: soRouteClipsIn } };
 
+
+
+/* ================= 30. Layout choice + first-run setup =================
+   Dec 30, 2026: Kyle wants the layout asked at the very beginning,
+   all five layouts kept for now to see what works best. First run
+   (no so-layout-choice saved): step 1 layout (+preset for C),
+   step 2 theme + description-text slider with live preview.
+   Later: Tools > Layout reopens the same cards; theme/text stay
+   in Tools > Theme. Choice persists; reload never re-asks. */
+function soApplyLayout(layoutId, presetId, opts) {
+  opts = opts || {};
+  soCurLayout = soLayoutById(layoutId).id;
+  soCurPreset = soPresetById(presetId).id;
+  if (opts.persist) {
+    soLayoutChoice = { layout: soCurLayout, preset: soCurPreset };
+    try { localStorage.setItem('so-layout-choice', JSON.stringify(soLayoutChoice)); } catch (e) {}
+  }
+  if (soRenderNav) soRenderNav();
+  const btn = $('#soLayoutBtn');
+  if (btn) btn.textContent = 'Layout: ' + soLayoutName(soCurLayout, soCurPreset);
+  if (opts.land) {
+    const hidden = new Set((soSettings.layout && soSettings.layout.hidden) || []);
+    const landTab = soLayoutLandTab(soCurLayout, soCurPreset);
+    const landGroup = soCurGroups().find(g => g.tabs.includes(landTab));
+    const candidates = [landTab].concat(landGroup ? landGroup.tabs : [])
+      .concat(soCurGroups().flatMap(g => g.tabs));
+    const targetTab = candidates.find(t => !hidden.has(t) &&
+      document.querySelector('header .tab-btn[data-tab="' + t + '"]'));
+    if (targetTab) {
+      soActiveGroup = soGroupOf(targetTab);
+      const tb = document.querySelector('header .tab-btn[data-tab="' + targetTab + '"]');
+      if (tb && !tb.classList.contains('active')) tb.click();
+      soOrganizeRefresh();
+    }
+  }
+}
+function soLayoutCardsHTML(selLayout, selPreset) {
+  return '<div role="radiogroup" aria-label="Layout">' + SO_LAYOUTS.map(l => {
+    const chips = soLayoutGroups(l.id, selPreset).map(g =>
+      '<span class="so-layout-chip' + (g.dim ? ' dim' : '') + '">' + g.label + '</span>'
+    ).join('<span class="so-layout-arrow">›</span>');
+    return '<button type="button" class="so-layout-card" role="radio" data-so-layout="' + l.id + '"' +
+      ' aria-checked="' + (selLayout === l.id) + '">' +
+      '<span class="so-layout-name">' + l.tag + ' · ' + l.name +
+      (l.rec ? ' <span class="so-layout-rec">Recommended</span>' : '') +
+      '<svg class="so-layout-check" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg></span>' +
+      '<span class="so-desc so-layout-desc" style="display:block">' + l.desc + '</span>' +
+      '<span class="so-layout-chips">' + chips + '</span></button>';
+  }).join('') + '</div>';
+}
+function soPresetRowHTML(selPreset) {
+  return '<div class="so-setup-step" style="margin:2px 0 8px">Producer preset</div>' +
+    '<div class="so-preset-row" role="group" aria-label="Producer preset">' +
+    SO_PRESETS.map(pr =>
+      '<button type="button" class="so-preset-btn" data-so-preset="' + pr.id + '"' +
+      ' aria-pressed="' + (selPreset === pr.id) + '">' + pr.name + '</button>').join('') +
+    '</div>';
+}
+function soBindLayoutCards(root, state, rerender) {
+  root.querySelectorAll('[data-so-layout]').forEach(card => {
+    card.onclick = () => { state.layout = card.dataset.soLayout; rerender(); };
+  });
+  root.querySelectorAll('[data-so-preset]').forEach(b => {
+    b.onclick = () => { state.preset = b.dataset.soPreset; rerender(); };
+  });
+}
+
+/* ---- Tools > Layout picker ---- */
+let soLayoutOverlay = null;
+function soOpenLayoutPicker() {
+  if (!soLayoutOverlay) {
+    soLayoutOverlay = document.createElement('div');
+    soLayoutOverlay.id = 'soLayoutOverlay';
+    document.body.appendChild(soLayoutOverlay);
+    soLayoutOverlay.addEventListener('click', e => {
+      if (e.target === soLayoutOverlay) soLayoutOverlay.classList.remove('open');
+    });
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') soLayoutOverlay.classList.remove('open');
+    });
+  }
+  const state = { layout: soCurLayout, preset: soCurPreset };
+  const render = () => {
+    const sheet = soLayoutOverlay.querySelector('.so-setup-sheet');
+    const scroll = sheet ? sheet.scrollTop : 0;
+    soLayoutOverlay.innerHTML =
+      '<div class="so-setup-sheet" role="dialog" aria-label="Layout">' +
+        '<div style="display:flex;align-items:center;gap:8px">' +
+          '<h2 class="so-setup-title" style="flex:1">Layout</h2>' +
+          '<button type="button" class="so-setup-close" data-so-layout-close aria-label="Close layout picker">✕</button>' +
+        '</div>' +
+        '<p class="so-desc so-setup-sub">Groups reorder right away when you tap Done. ' +
+          'Every tool stays, in every layout.</p>' +
+        soLayoutCardsHTML(state.layout, state.preset) +
+        (state.layout === 'c' ? soPresetRowHTML(state.preset) : '') +
+        '<div class="so-setup-actions">' +
+          '<button type="button" class="so-setup-ghost" data-so-layout-close>Cancel</button>' +
+          '<button type="button" class="so-setup-primary" data-so-layout-done>Done</button>' +
+        '</div></div>';
+    const newSheet = soLayoutOverlay.querySelector('.so-setup-sheet');
+    if (newSheet) newSheet.scrollTop = scroll;
+    soBindLayoutCards(soLayoutOverlay, state, render);
+    soLayoutOverlay.querySelectorAll('[data-so-layout-close]').forEach(b => {
+      b.onclick = () => soLayoutOverlay.classList.remove('open');
+    });
+    soLayoutOverlay.querySelector('[data-so-layout-done]').onclick = () => {
+      soApplyLayout(state.layout, state.preset, { persist: true, land: true });
+      soLayoutOverlay.classList.remove('open');
+      toast('Layout: ' + soLayoutName(soCurLayout, soCurPreset));
+    };
+  };
+  render();
+  soLayoutOverlay.classList.add('open');
+}
+
+/* ---- first-run setup ---- */
+const SO_SETUP_THEMES = [
+  { id: 'system', name: 'System' }, { id: 'dark', name: 'Dark' },
+  { id: 'light', name: 'Light' }, { id: 'paper', name: 'Paper' },
+  { id: 'trippy', name: 'Trippy' }, { id: 'neon', name: 'Neon' },
+];
+function soBuildFirstRun() {
+  if (soLayoutChoice) return; // already chosen; never re-ask
+  const overlay = document.createElement('div');
+  overlay.id = 'soFirstRunOverlay';
+  overlay.className = 'open';
+  document.body.appendChild(overlay);
+  const state = { layout: 'a', preset: 'full-studio', step: 1 };
+  const finish = () => {
+    soApplyLayout(state.layout, state.preset, { persist: true, land: true });
+    overlay.remove();
+    toast('Layout: ' + soLayoutName(soCurLayout, soCurPreset));
+  };
+  const render = () => {
+    const sheet = overlay.querySelector('.so-setup-sheet');
+    const scroll = sheet ? sheet.scrollTop : 0;
+    let inner = '';
+    if (state.step === 1) {
+      inner =
+        '<div class="so-setup-step">Step 1 of 2 · Layout</div>' +
+        '<h2 class="so-setup-title">How do you want it laid out?</h2>' +
+        '<p class="so-desc so-setup-sub">Pick one to start. You can switch any time in Tools, ' +
+          'and every tool is in every layout.</p>' +
+        soLayoutCardsHTML(state.layout, state.preset) +
+        (state.layout === 'c' ? soPresetRowHTML(state.preset) : '') +
+        '<div class="so-setup-actions">' +
+          '<button type="button" class="so-setup-ghost" data-so-setup-skip>Skip</button>' +
+          '<button type="button" class="so-setup-primary" data-so-setup-continue>Continue</button>' +
+        '</div>';
+    } else {
+      const curTheme = window.soTheme ? window.soTheme.get() : 'system';
+      inner =
+        '<div class="so-setup-step">Step 2 of 2 · Look + text</div>' +
+        '<h2 class="so-setup-title">Pick a look</h2>' +
+        '<p class="so-desc so-setup-sub">Tap a theme to preview it. ' +
+          'The slider sizes description text; the preview shows what changes.</p>' +
+        '<div class="so-theme-grid">' +
+          SO_SETUP_THEMES.map(m =>
+            '<button type="button" class="so-theme-card" data-so-setup-theme="' + m.id + '"' +
+            ' aria-pressed="' + (curTheme === m.id) + '">' +
+            '<span class="so-theme-swatch" data-mode="' + m.id + '"></span>' +
+            '<span class="so-theme-row"><span class="so-theme-name">' + m.name + '</span>' +
+            '<svg class="so-theme-check" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg></span>' +
+            '</button>').join('') +
+        '</div>' +
+        (window.soA11y ? window.soA11y.descCtlHTML() : '') +
+        '<div class="so-setup-actions">' +
+          '<button type="button" class="so-setup-ghost" data-so-setup-back>Back</button>' +
+          '<button type="button" class="so-setup-ghost" data-so-setup-skip2>Skip</button>' +
+          '<button type="button" class="so-setup-primary" data-so-setup-start>Start</button>' +
+        '</div>';
+    }
+    overlay.innerHTML =
+      '<div class="so-setup-sheet" role="dialog" aria-modal="true" aria-label="Sounding Out setup">' +
+      inner + '</div>';
+    const newSheet = overlay.querySelector('.so-setup-sheet');
+    if (newSheet) newSheet.scrollTop = scroll;
+    soBindLayoutCards(overlay, state, render);
+    if (window.soA11y) window.soA11y.bindDesc(overlay);
+    const q = sel => overlay.querySelector(sel);
+    if (q('[data-so-setup-continue]')) q('[data-so-setup-continue]').onclick = () => {
+      state.step = 2; render();
+      const ns = overlay.querySelector('.so-setup-sheet');
+      if (ns) ns.scrollTop = 0;
+    };
+    if (q('[data-so-setup-skip]')) q('[data-so-setup-skip]').onclick = () => {
+      state.layout = 'a'; state.preset = 'full-studio'; finish();
+    };
+    if (q('[data-so-setup-back]')) q('[data-so-setup-back]').onclick = () => {
+      state.step = 1; render();
+    };
+    if (q('[data-so-setup-skip2]')) q('[data-so-setup-skip2]').onclick = finish;
+    if (q('[data-so-setup-start]')) q('[data-so-setup-start]').onclick = finish;
+    overlay.querySelectorAll('[data-so-setup-theme]').forEach(card => {
+      card.onclick = () => {
+        if (window.soTheme) window.soTheme.set(card.dataset.soSetupTheme);
+        render();
+      };
+    });
+  };
+  render();
+}
+SO.layoutChoice = {
+  get: () => ({ layout: soCurLayout, preset: soCurPreset, saved: !!soLayoutChoice }),
+  set: (layout, preset) => soApplyLayout(layout, preset, { persist: true, land: true }),
+  openPicker: soOpenLayoutPicker,
+  layouts: SO_LAYOUTS, presets: SO_PRESETS,
+  groupsFor: soLayoutGroups,
+};
 
 /* ================= Init ================= */
 soBuildSamplePanel();
@@ -13776,6 +14141,7 @@ soBuildAccounts();
 soBuildAutosave();
 soBuildSettings();
 soBuildOrganize();
+soBuildFirstRun();
 renderSampleList();
 soJamInit();
 soLoadSharedHash();
